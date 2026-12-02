@@ -31,20 +31,16 @@ typedef struct _PDEV {
     LONG lDelta;                /* bytes per scan line */
     PBYTE pjScreen;             /* framebuffer, mapped by the miniport */
 
-    /* Dirty-rectangle state; guarded by GDI's per-device lock. */
+    /* Bounds gathered within one drawing call; guarded by GDI's device lock. */
     BOOL bDirty;
     RECTL rclDirty;
-    LONGLONG llLastFlush;       /* performance-counter ticks */
-    LONGLONG llFlushInterval;
 } PDEV, *PPDEV;
 
 /* enable.c */
 BOOL bSetMode(PPDEV ppdev);
 
 /* draw.c */
-/* HOOK_SYNCHRONIZE is what makes GDI call DrvSynchronizeSurface. */
-#define FLUSH_HOOKS (HOOK_SYNCHRONIZE | \
-                     HOOK_BITBLT | HOOK_COPYBITS | HOOK_STRETCHBLT | HOOK_STRETCHBLTROP | \
+#define FLUSH_HOOKS (HOOK_BITBLT | HOOK_COPYBITS | HOOK_STRETCHBLT | HOOK_STRETCHBLTROP | \
                      HOOK_PLGBLT | HOOK_TEXTOUT | HOOK_PAINT | HOOK_LINETO | \
                      HOOK_STROKEPATH | HOOK_FILLPATH | HOOK_STROKEANDFILLPATH | \
                      HOOK_ALPHABLEND | HOOK_TRANSPARENTBLT | HOOK_GRADIENTFILL)

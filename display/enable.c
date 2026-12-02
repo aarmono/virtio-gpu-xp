@@ -15,7 +15,6 @@ static const DRVFN gadrvfn[] = {
     { INDEX_DrvDisableSurface,      (PFN)DrvDisableSurface      },
     { INDEX_DrvAssertMode,          (PFN)DrvAssertMode          },
     { INDEX_DrvGetModes,            (PFN)DrvGetModes            },
-    { INDEX_DrvSynchronizeSurface,  (PFN)DrvSynchronizeSurface  },
     { INDEX_DrvBitBlt,              (PFN)DrvBitBlt              },
     { INDEX_DrvCopyBits,            (PFN)DrvCopyBits            },
     { INDEX_DrvStretchBlt,          (PFN)DrvStretchBlt          },
@@ -232,7 +231,6 @@ DrvEnablePDEV(
     VIDEO_MODE_INFORMATION mode;
     GDIINFO gdi;
     DEVINFO devinfo;
-    LONGLONG llFrequency;
 
     UNREFERENCED_PARAMETER(pwszLogAddress);
     UNREFERENCED_PARAMETER(cPat);
@@ -255,10 +253,6 @@ DrvEnablePDEV(
     ppdev->cxScreen = mode.VisScreenWidth;
     ppdev->cyScreen = mode.VisScreenHeight;
     ppdev->lDelta = mode.ScreenStride;
-
-    /* DESIGN.md section 8: at most one flush request per 8 ms from the hooks. */
-    EngQueryPerformanceFrequency(&llFrequency);
-    ppdev->llFlushInterval = llFrequency / 125;
 
     ppdev->hpalDefault = EngCreatePalette(PAL_BITFIELDS, 0, NULL,
                                           mode.RedMask, mode.GreenMask, mode.BlueMask);
@@ -319,7 +313,6 @@ DrvEnablePDEV(
 
     memset(&devinfo, 0, sizeof(devinfo));
     devinfo.flGraphicsCaps = GCAPS_OPAQUERECT;
-    devinfo.flGraphicsCaps2 = GCAPS2_SYNCTIMER | GCAPS2_SYNCFLUSH;
     devinfo.lfDefaultFont = glfSystem;
     devinfo.lfAnsiVarFont = glfAnsiVar;
     devinfo.lfAnsiFixFont = glfAnsiFix;

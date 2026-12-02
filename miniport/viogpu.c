@@ -4,10 +4,13 @@
  * Stage 1 of DESIGN.md: PCI/virtio transport, device bring-up, mode list,
  * mode set, the standard IOCTLs, reset and power.
  *
- * Not here yet: the asynchronous flush path (DPC), the cursor queue,
- * host-resize handling and DirectDraw sharing. Until the DPC path exists,
- * every command, IOCTL_VIOGPU_FLUSH included, is synchronous (submit, kick,
- * poll) with queue interrupts suppressed.
+ * Screen updates (IOCTL_VIOGPU_FLUSH) are asynchronous: a request is merged
+ * into a pending rectangle, at most one TRANSFER/FLUSH pair is in flight, and
+ * the completion DPC sends whatever accumulated meanwhile (DESIGN.md
+ * section 8). Bring-up and mode-set commands are synchronous: submit, kick,
+ * and poll with the lock held.
+ *
+ * Not here yet: the cursor queue, host-resize handling and DirectDraw sharing.
  */
 
 #include "dderror.h"
@@ -56,6 +59,22 @@ C_ASSERT(VIOGPU_FB_BYTES % VIOGPU_PAGE_SIZE == 0);
 #define VIOGPU_RESP_BYTES       sizeof(VIRTIO_GPU_RESP_EDID)
 C_ASSERT(VIOGPU_RESP_OFFSET + VIOGPU_RESP_BYTES <= VIOGPU_PAGE_SIZE);
 
+/* The asynchronous flush pair has its own buffers in the same page. */
+#define VIOGPU_FLUSH_OFFSET     2048
+#define VIOGPU_TRANSFER_CMD     0
+#define VIOGPU_TRANSFER_RESP    64
+#define VIOGPU_FLUSH_CMD        128
+#define VIOGPU_FLUSH_RESP       192
+C_ASSERT(VIOGPU_RESP_OFFSET + VIOGPU_RESP_BYTES <= VIOGPU_FLUSH_OFFSET);
+
+/*
+ * Control-queue descriptors are assigned statically, so the head index in a
+ * used-ring entry says which request completed.
+ */
+#define VIOGPU_DESC_SYNC        0       /* 0..2: synchronous command */
+#define VIOGPU_DESC_TRANSFER    3       /* 3..4: flush pair, TRANSFER_TO_HOST_2D */
+#define VIOGPU_DESC_FLUSH       5       /* 5..6: flush pair, RESOURCE_FLUSH */
+
 /* 20 us stalls; about two seconds before a command is declared lost. */
 #define VIOGPU_POLL_STALL_US    20
 #define VIOGPU_POLL_LIMIT       100000
@@ -93,7 +112,17 @@ typedef struct _VIOGPU_DEVICE_EXTENSION {
     PUCHAR Resp;
     ULONGLONG CmdPa;
     ULONGLONG RespPa;
-    PSPIN_LOCK Lock;            /* guards the queues and Cmd/Resp */
+    PUCHAR FlushBuf;
+    ULONGLONG FlushBufPa;
+    PSPIN_LOCK Lock;            /* guards the queues, buffers and flush state */
+
+    /* DESIGN.md section 8. All guarded by Lock. */
+    BOOLEAN SyncDone;           /* the synchronous command has completed */
+    BOOLEAN FlushInFlight;      /* a flush pair is on the queue */
+    BOOLEAN PendingValid;       /* Pending holds a rectangle to send next */
+    VIOGPU_RECT Pending;
+    ULONG FlushRequests;
+    ULONG FlushSubmits;
 
     PUCHAR FrameBuffer;
     VIRTIO_GPU_MEM_ENTRY *Entries;  /* physical runs backing FrameBuffer */
@@ -197,6 +226,10 @@ ViogpuResetDevice(
     Ext->ModeActive = FALSE;
     Ext->ResourceCreated = FALSE;
 
+    /* Whatever was on the queues will never complete. */
+    Ext->FlushInFlight = FALSE;
+    Ext->PendingValid = FALSE;
+
     if (Ext->CommonCfg == NULL) {
         return;
     }
@@ -205,6 +238,19 @@ ViogpuResetDevice(
     for (i = 0; i < 1000 && CommonRead8(Ext, VIRTIO_COMMON_STATUS) != 0; i++) {
         VideoPortStallExecution(50);
     }
+}
+
+/* ViogpuResetDevice for normal contexts, where the DPC may be running. */
+static VOID
+ViogpuResetDeviceLocked(
+    PVIOGPU_DEVICE_EXTENSION Ext
+    )
+{
+    UCHAR irql;
+
+    VideoPortAcquireSpinLock(Ext, Ext->Lock, &irql);
+    ViogpuResetDevice(Ext);
+    VideoPortReleaseSpinLock(Ext, Ext->Lock, irql);
 }
 
 static BOOLEAN
@@ -241,8 +287,8 @@ ViogpuSetupQueue(
     q->Avail = (volatile VRING_AVAIL *)(page + VIOGPU_AVAIL_OFFSET);
     q->Used = (volatile VRING_USED *)(page + VIOGPU_USED_OFFSET);
 
-    /* Completion is polled for now, so ask the device not to interrupt. */
-    q->Avail->Flags = VRING_AVAIL_F_NO_INTERRUPT;
+    /* The control queue completes through the DPC; the cursor queue is unused. */
+    q->Avail->Flags = (USHORT)(Index == VIRTIO_GPU_QUEUE_CONTROL ? 0 : VRING_AVAIL_F_NO_INTERRUPT);
 
     notifyOffset = (ULONG)CommonRead16(Ext, VIRTIO_COMMON_Q_NOFF) * Ext->NotifyOffMultiplier;
     if (notifyOffset + sizeof(USHORT) > Ext->NotifyCfgLength) {
@@ -269,7 +315,7 @@ ViogpuStartDevice(
     UCHAR status;
     USHORT i;
 
-    ViogpuResetDevice(Ext);
+    ViogpuResetDeviceLocked(Ext);
 
     status = VIRTIO_STATUS_ACKNOWLEDGE;
     CommonWrite8(Ext, VIRTIO_COMMON_STATUS, status);
@@ -320,6 +366,200 @@ ViogpuStartDevice(
 Fail:
     CommonWrite8(Ext, VIRTIO_COMMON_STATUS, status | VIRTIO_STATUS_FAILED);
     return FALSE;
+}
+
+/* ---- Asynchronous flush ------------------------------------------------- */
+
+/*
+ * Put Ext->Pending on the control queue as a TRANSFER_TO_HOST_2D and
+ * RESOURCE_FLUSH pair (DESIGN.md 5.3). Lock held; no flush in flight.
+ */
+static VOID
+ViogpuSubmitPendingFlush(
+    PVIOGPU_DEVICE_EXTENSION Ext
+    )
+{
+    VIOGPU_QUEUE *q = &Ext->Queue[VIRTIO_GPU_QUEUE_CONTROL];
+    VIRTIO_GPU_TRANSFER_TO_HOST_2D *transfer =
+        (VIRTIO_GPU_TRANSFER_TO_HOST_2D *)(Ext->FlushBuf + VIOGPU_TRANSFER_CMD);
+    VIRTIO_GPU_RESOURCE_FLUSH *flush =
+        (VIRTIO_GPU_RESOURCE_FLUSH *)(Ext->FlushBuf + VIOGPU_FLUSH_CMD);
+    VIRTIO_GPU_RECT rect;
+    USHORT availIdx;
+
+    Ext->PendingValid = FALSE;
+    if (!Ext->QueuesLive || !Ext->ModeActive) {
+        return;
+    }
+
+    rect.X = Ext->Pending.Left;
+    rect.Y = Ext->Pending.Top;
+    rect.Width = Ext->Pending.Right - Ext->Pending.Left;
+    rect.Height = Ext->Pending.Bottom - Ext->Pending.Top;
+
+    VideoPortZeroMemory(transfer, sizeof(*transfer));
+    transfer->Hdr.Type = VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D;
+    transfer->Rect = rect;
+    transfer->Offset = (ULONGLONG)rect.Y * (Ext->Modes[Ext->CurrentMode].Width * 4) +
+                       (ULONGLONG)rect.X * 4;
+    transfer->ResourceId = VIOGPU_FB_RESOURCE;
+
+    VideoPortZeroMemory(flush, sizeof(*flush));
+    flush->Hdr.Type = VIRTIO_GPU_CMD_RESOURCE_FLUSH;
+    flush->Rect = rect;
+    flush->ResourceId = VIOGPU_FB_RESOURCE;
+
+    q->Desc[VIOGPU_DESC_TRANSFER].Addr = Ext->FlushBufPa + VIOGPU_TRANSFER_CMD;
+    q->Desc[VIOGPU_DESC_TRANSFER].Len = sizeof(*transfer);
+    q->Desc[VIOGPU_DESC_TRANSFER].Flags = VRING_DESC_F_NEXT;
+    q->Desc[VIOGPU_DESC_TRANSFER].Next = VIOGPU_DESC_TRANSFER + 1;
+    q->Desc[VIOGPU_DESC_TRANSFER + 1].Addr = Ext->FlushBufPa + VIOGPU_TRANSFER_RESP;
+    q->Desc[VIOGPU_DESC_TRANSFER + 1].Len = sizeof(VIRTIO_GPU_CTRL_HDR);
+    q->Desc[VIOGPU_DESC_TRANSFER + 1].Flags = VRING_DESC_F_WRITE;
+    q->Desc[VIOGPU_DESC_TRANSFER + 1].Next = 0;
+
+    q->Desc[VIOGPU_DESC_FLUSH].Addr = Ext->FlushBufPa + VIOGPU_FLUSH_CMD;
+    q->Desc[VIOGPU_DESC_FLUSH].Len = sizeof(*flush);
+    q->Desc[VIOGPU_DESC_FLUSH].Flags = VRING_DESC_F_NEXT;
+    q->Desc[VIOGPU_DESC_FLUSH].Next = VIOGPU_DESC_FLUSH + 1;
+    q->Desc[VIOGPU_DESC_FLUSH + 1].Addr = Ext->FlushBufPa + VIOGPU_FLUSH_RESP;
+    q->Desc[VIOGPU_DESC_FLUSH + 1].Len = sizeof(VIRTIO_GPU_CTRL_HDR);
+    q->Desc[VIOGPU_DESC_FLUSH + 1].Flags = VRING_DESC_F_WRITE;
+    q->Desc[VIOGPU_DESC_FLUSH + 1].Next = 0;
+
+    /* Both requests, in order, with one kick. */
+    availIdx = q->Avail->Idx;
+    q->Avail->Ring[availIdx % q->Size] = VIOGPU_DESC_TRANSFER;
+    q->Avail->Ring[(USHORT)(availIdx + 1) % q->Size] = VIOGPU_DESC_FLUSH;
+    q->Avail->Idx = (USHORT)(availIdx + 2);
+    VideoPortWriteRegisterUshort(q->Notify, q->Index);
+
+    Ext->FlushInFlight = TRUE;
+    Ext->FlushSubmits++;
+    if ((Ext->FlushSubmits & 0xFF) == 0) {
+        ViogpuLog(("flush: %u requests, %u submits\n", Ext->FlushRequests, Ext->FlushSubmits));
+    }
+}
+
+/* Log a flush-pair response that is not OK_NODATA. Lock held. */
+static VOID
+ViogpuCheckFlushResponse(
+    PVIOGPU_DEVICE_EXTENSION Ext,
+    ULONG Offset
+    )
+{
+    VIRTIO_GPU_CTRL_HDR *resp = (VIRTIO_GPU_CTRL_HDR *)(Ext->FlushBuf + Offset);
+
+    if (resp->Type != VIRTIO_GPU_RESP_OK_NODATA) {
+        ViogpuLog(("flush pair: response %04x at offset %u\n", resp->Type, Offset));
+    }
+}
+
+/*
+ * Take completions off the control queue. Lock held. Called from the DPC and
+ * from the synchronous-command poll loop, which runs with the lock held and
+ * so cannot rely on the DPC.
+ */
+static VOID
+ViogpuDrain(
+    PVIOGPU_DEVICE_EXTENSION Ext
+    )
+{
+    VIOGPU_QUEUE *q = &Ext->Queue[VIRTIO_GPU_QUEUE_CONTROL];
+    ULONG id;
+
+    if (!Ext->QueuesLive) {
+        return;
+    }
+
+    while (q->LastUsed != q->Used->Idx) {
+        id = q->Used->Ring[q->LastUsed % q->Size].Id;
+        q->LastUsed++;
+
+        switch (id) {
+        case VIOGPU_DESC_SYNC:
+            Ext->SyncDone = TRUE;
+            break;
+
+        case VIOGPU_DESC_TRANSFER:
+            ViogpuCheckFlushResponse(Ext, VIOGPU_TRANSFER_RESP);
+            break;
+
+        case VIOGPU_DESC_FLUSH:
+            ViogpuCheckFlushResponse(Ext, VIOGPU_FLUSH_RESP);
+            Ext->FlushInFlight = FALSE;
+            if (Ext->PendingValid) {
+                ViogpuSubmitPendingFlush(Ext);
+            }
+            break;
+
+        default:
+            ViogpuLog(("unexpected used id %u\n", id));
+            break;
+        }
+    }
+}
+
+/*
+ * IOCTL_VIOGPU_FLUSH: merge a (clipped, non-empty) rectangle into the pending
+ * one and send it unless a flush is already in flight, in which case the
+ * completion DPC sends it. Never waits.
+ */
+static VOID
+ViogpuQueueFlush(
+    PVIOGPU_DEVICE_EXTENSION Ext,
+    LONG Left,
+    LONG Top,
+    LONG Right,
+    LONG Bottom
+    )
+{
+    UCHAR irql;
+
+    VideoPortAcquireSpinLock(Ext, Ext->Lock, &irql);
+
+    Ext->FlushRequests++;
+    if (Ext->PendingValid) {
+        if (Left < Ext->Pending.Left) {
+            Ext->Pending.Left = Left;
+        }
+        if (Top < Ext->Pending.Top) {
+            Ext->Pending.Top = Top;
+        }
+        if (Right > Ext->Pending.Right) {
+            Ext->Pending.Right = Right;
+        }
+        if (Bottom > Ext->Pending.Bottom) {
+            Ext->Pending.Bottom = Bottom;
+        }
+    } else {
+        Ext->Pending.Left = Left;
+        Ext->Pending.Top = Top;
+        Ext->Pending.Right = Right;
+        Ext->Pending.Bottom = Bottom;
+        Ext->PendingValid = TRUE;
+    }
+
+    if (!Ext->FlushInFlight) {
+        ViogpuSubmitPendingFlush(Ext);
+    }
+
+    VideoPortReleaseSpinLock(Ext, Ext->Lock, irql);
+}
+
+static VOID
+ViogpuDpc(
+    PVOID HwDeviceExtension,
+    PVOID Context
+    )
+{
+    PVIOGPU_DEVICE_EXTENSION ext = HwDeviceExtension;
+
+    UNREFERENCED_PARAMETER(Context);
+
+    VideoPortAcquireSpinLockAtDpcLevel(ext, ext->Lock);
+    ViogpuDrain(ext);
+    VideoPortReleaseSpinLockFromDpcLevel(ext, ext->Lock);
 }
 
 /* ---- Synchronous commands ----------------------------------------------- */
@@ -373,8 +613,9 @@ ViogpuSubmitEx(
     }
 
     resp->Type = 0;
+    Ext->SyncDone = FALSE;
 
-    /* Only one command is ever outstanding, so the first descriptors suffice. */
+    /* One synchronous command at a time: descriptors VIOGPU_DESC_SYNC onward. */
     q->Desc[0].Addr = Ext->CmdPa;
     q->Desc[0].Len = CmdBytes;
     q->Desc[0].Flags = VRING_DESC_F_NEXT;
@@ -393,22 +634,33 @@ ViogpuSubmitEx(
     q->Desc[last].Next = 0;
 
     availIdx = q->Avail->Idx;
-    q->Avail->Ring[availIdx % q->Size] = 0;
+    q->Avail->Ring[availIdx % q->Size] = VIOGPU_DESC_SYNC;
     q->Avail->Idx = (USHORT)(availIdx + 1);
 
     VideoPortWriteRegisterUshort(q->Notify, q->Index);
 
-    for (i = 0; q->Used->Idx == q->LastUsed; i++) {
+    /*
+     * Poll with the lock held. The DPC cannot run meanwhile, so drain here;
+     * that also completes (and resubmits) any flush pair sharing the queue.
+     */
+    for (i = 0; ; i++) {
+        if (QueueIndex == VIRTIO_GPU_QUEUE_CONTROL) {
+            ViogpuDrain(Ext);
+        }
+        if (Ext->SyncDone) {
+            break;
+        }
         if (i == VIOGPU_POLL_LIMIT) {
             /* Stop using the device rather than stall on every command. */
             Ext->QueuesLive = FALSE;
             Ext->ModeActive = FALSE;
+            Ext->FlushInFlight = FALSE;
+            Ext->PendingValid = FALSE;
             ViogpuLog(("command %04x timed out\n", cmd->Type));
             return FALSE;
         }
         VideoPortStallExecution(VIOGPU_POLL_STALL_US);
     }
-    q->LastUsed = q->Used->Idx;
 
     if (resp->Type != ExpectedType) {
         ViogpuLog(("command %04x: response %04x, expected %04x\n",
@@ -679,6 +931,7 @@ ViogpuSetMode(
 {
     ULONG width;
     ULONG height;
+    UCHAR irql;
 
     if (Index >= Ext->NumModes) {
         return ERROR_INVALID_PARAMETER;
@@ -687,7 +940,14 @@ ViogpuSetMode(
     height = Ext->Modes[Index].Height;
     ViogpuLog(("set mode %u: %ux%u\n", Index, width, height));
 
+    /*
+     * Stop new flushes. A pair already on the queue is ahead of the commands
+     * below, so it still completes against the old resource.
+     */
+    VideoPortAcquireSpinLock(Ext, Ext->Lock, &irql);
     Ext->ModeActive = FALSE;
+    Ext->PendingValid = FALSE;
+    VideoPortReleaseSpinLock(Ext, Ext->Lock, irql);
 
     /* A reset (text mode, power) leaves the device needing bring-up again. */
     if (!Ext->QueuesLive && !ViogpuStartDevice(Ext)) {
@@ -715,8 +975,10 @@ ViogpuSetMode(
         return ERROR_INVALID_FUNCTION;
     }
 
+    VideoPortAcquireSpinLock(Ext, Ext->Lock, &irql);
     Ext->CurrentMode = Index;
     Ext->ModeActive = TRUE;
+    VideoPortReleaseSpinLock(Ext, Ext->Lock, irql);
     ViogpuLog(("mode %u active\n", Index));
     return NO_ERROR;
 }
@@ -912,6 +1174,8 @@ ViogpuFindAdapter(
     ext->Resp = ext->Dma + VIOGPU_NUM_QUEUES * VIOGPU_PAGE_SIZE + VIOGPU_RESP_OFFSET;
     ext->CmdPa = ext->DmaPa + VIOGPU_NUM_QUEUES * VIOGPU_PAGE_SIZE + VIOGPU_CMD_OFFSET;
     ext->RespPa = ext->DmaPa + VIOGPU_NUM_QUEUES * VIOGPU_PAGE_SIZE + VIOGPU_RESP_OFFSET;
+    ext->FlushBuf = ext->Dma + VIOGPU_NUM_QUEUES * VIOGPU_PAGE_SIZE + VIOGPU_FLUSH_OFFSET;
+    ext->FlushBufPa = ext->DmaPa + VIOGPU_NUM_QUEUES * VIOGPU_PAGE_SIZE + VIOGPU_FLUSH_OFFSET;
     ext->CurrentMode = VIOGPU_NO_MODE;
     ext->Entries = (VIRTIO_GPU_MEM_ENTRY *)(ext->Dma + VIOGPU_ENTRY_OFFSET);
     ext->EntriesPa = ext->DmaPa + VIOGPU_ENTRY_OFFSET;
@@ -984,6 +1248,9 @@ ViogpuInterrupt(
     if (isr & VIRTIO_ISR_CONFIG) {
         ext->ConfigChanges++;
     }
+    if ((isr & VIRTIO_ISR_QUEUE) && ext->Lock != NULL) {
+        VideoPortQueueDpc(ext, ViogpuDpc, NULL);
+    }
     return TRUE;
 }
 
@@ -1030,7 +1297,7 @@ ViogpuSetPowerState(
         VideoPowerControl->PowerState != VideoPowerOn &&
         VideoPowerControl->PowerState != VideoPowerHibernate) {
         ViogpuLog(("power state %u: reset\n", VideoPowerControl->PowerState));
-        ViogpuResetDevice(ext);
+        ViogpuResetDeviceLocked(ext);
     }
     return NO_ERROR;
 }
@@ -1176,11 +1443,10 @@ ViogpuStartIO(
         top = in->Top < 0 ? 0 : in->Top;
         right = in->Right > width ? width : in->Right;
         bottom = in->Bottom > height ? height : in->Bottom;
-        status = NO_ERROR;
-        if (left < right && top < bottom &&
-            !ViogpuFlushRect(ext, left, top, right - left, bottom - top, width * 4)) {
-            status = ERROR_DEV_NOT_EXIST;
+        if (left < right && top < bottom) {
+            ViogpuQueueFlush(ext, left, top, right, bottom);
         }
+        status = NO_ERROR;
         break;
     }
 
@@ -1204,7 +1470,7 @@ ViogpuStartIO(
 
     case IOCTL_VIDEO_RESET_DEVICE:
         ViogpuLog(("reset device\n"));
-        ViogpuResetDevice(ext);
+        ViogpuResetDeviceLocked(ext);
         status = NO_ERROR;
         break;
 

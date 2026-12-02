@@ -3,7 +3,12 @@
  *
  * Every hook does the same three things: let the matching Eng routine draw
  * into the framebuffer, and if it succeeded and the destination was the
- * primary surface, merge the affected bounds into the dirty rectangle.
+ * primary surface, send the affected bounds to the miniport.
+ *
+ * There is no throttling here. The miniport keeps at most one flush in flight
+ * and merges requests that arrive meanwhile, so the host round trip sets the
+ * rate and nothing waits on a timer. (GDI's sync timer measured about 75 ms
+ * in the XP SP3 test guest, too coarse to carry leftover rectangles.)
  */
 
 #include "driver.h"
@@ -46,7 +51,6 @@ vFlush(
     rect.Right = ppdev->rclDirty.right;
     rect.Bottom = ppdev->rclDirty.bottom;
     ppdev->bDirty = FALSE;
-    EngQueryPerformanceCounter(&ppdev->llLastFlush);
 
     ulStatus = EngDeviceIoControl(ppdev->hDriver, IOCTL_VIOGPU_FLUSH, &rect, sizeof(rect),
                                   NULL, 0, &cjReturned);
@@ -57,18 +61,18 @@ vFlush(
 }
 
 /*
- * Merge a rectangle into the dirty state. prcl may be unordered (the stretch
- * calls) or NULL (meaning the whole screen); pco further limits it.
+ * Merge a rectangle into the dirty state without sending it. prcl may be
+ * unordered (the stretch calls) or NULL (meaning the whole screen); pco
+ * further limits it.
  */
 static VOID
-vDirty(
+vAccumulate(
     PPDEV ppdev,
     const RECTL *prcl,
     CLIPOBJ *pco
     )
 {
     RECTL rcl;
-    LONGLONG llNow;
 
     if (prcl != NULL) {
         rcl.left = min(prcl->left, prcl->right);
@@ -106,15 +110,18 @@ vDirty(
         ppdev->rclDirty = rcl;
         ppdev->bDirty = TRUE;
     }
+}
 
-    /*
-     * The first update after idle goes out now; a burst is left to accumulate
-     * and DrvSynchronizeSurface sends whatever remains.
-     */
-    EngQueryPerformanceCounter(&llNow);
-    if (llNow - ppdev->llLastFlush >= ppdev->llFlushInterval) {
-        vFlush(ppdev);
-    }
+/* Report one rectangle and send it. */
+static VOID
+vDirty(
+    PPDEV ppdev,
+    const RECTL *prcl,
+    CLIPOBJ *pco
+    )
+{
+    vAccumulate(ppdev, prcl, pco);
+    vFlush(ppdev);
 }
 
 VOID
@@ -140,24 +147,6 @@ vDirtyClip(
         vDirty(ppdev, &pco->rclBounds, NULL);
     } else {
         vDirty(ppdev, NULL, NULL);
-    }
-}
-
-/* GDI's periodic and explicit sync points (GCAPS2_SYNCTIMER, GCAPS2_SYNCFLUSH). */
-VOID
-DrvSynchronizeSurface(
-    SURFOBJ *pso,
-    RECTL *prcl,
-    FLONG fl
-    )
-{
-    PPDEV ppdev = ppdevPrimary(pso);
-
-    UNREFERENCED_PARAMETER(prcl);
-    UNREFERENCED_PARAMETER(fl);
-
-    if (ppdev != NULL) {
-        vFlush(ppdev);
     }
 }
 
@@ -309,16 +298,17 @@ DrvTextOut(
     b = EngTextOut(pso, pstro, pfo, pco, prclExtra, prclOpaque, pboFore, pboOpaque,
                    pptlOrg, mix);
     if (b && ppdev != NULL) {
-        vDirty(ppdev, &pstro->rclBkGround, pco);
+        vAccumulate(ppdev, &pstro->rclBkGround, pco);
         if (prclOpaque != NULL) {
-            vDirty(ppdev, prclOpaque, pco);
+            vAccumulate(ppdev, prclOpaque, pco);
         }
         /* prclExtra is an array terminated by an all-zero rectangle. */
         for (; prclExtra != NULL &&
                (prclExtra->left | prclExtra->top | prclExtra->right | prclExtra->bottom) != 0;
              prclExtra++) {
-            vDirty(ppdev, prclExtra, pco);
+            vAccumulate(ppdev, prclExtra, pco);
         }
+        vFlush(ppdev);
     }
     return b;
 }

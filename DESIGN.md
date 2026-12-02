@@ -192,17 +192,18 @@ Defined with `CTL_CODE(FILE_DEVICE_VIDEO, 0x800 + n, METHOD_BUFFERED, FILE_ANY_A
 
 Goals: the first update after idle goes out immediately; bursts are coalesced; the last update is never stranded.
 
-State in the miniport: `pending` (rectangle, possibly empty), `inFlight` (boolean), `lastFlushTime`.
+State in the miniport: `pending` (rectangle, possibly empty) and `inFlight` (boolean).
 
 1. The display driver accumulates a bounding rectangle in its `PDEV` during each hooked call.
-2. At the end of a hooked call, if at least 8 ms have passed since its last flush request, it sends `IOCTL_VIOGPU_FLUSH` and clears its rectangle. Otherwise it leaves the rectangle for the timer.
-3. GDI's periodic sync callback (`DrvSynchronizeSurface` with `DSS_TIMER_EVENT`, enabled by `GCAPS2_SYNCTIMER`) sends any rectangle left over. `DSS_FLUSH_EVENT` (enabled by `GCAPS2_SYNCFLUSH`) does the same.
-4. In the miniport, a flush request is merged into `pending`. If `inFlight` is false, the miniport submits `pending` as sequence 5.3 and sets `inFlight`.
-5. The completion DPC clears `inFlight` and, if `pending` is non-empty, submits it.
+2. At the end of every hooked call it sends that rectangle with `IOCTL_VIOGPU_FLUSH` and clears it. The display driver does no throttling and keeps nothing between calls.
+3. In the miniport, a flush request is merged into `pending`. If `inFlight` is false, the miniport submits `pending` as sequence 5.3 and sets `inFlight`.
+4. The completion DPC clears `inFlight` and, if `pending` is non-empty, submits it.
 
-All of step 4 and 5 run under one spin lock, using preallocated request and response buffers. Nothing in this path allocates or waits.
+Steps 3 and 4 run under one spin lock, using preallocated request and response buffers. Nothing in this path allocates or waits. The host round trip is the rate limit: at most one flush pair is outstanding, and everything drawn meanwhile goes out as one merged rectangle when it completes.
 
-**Verify:** the period of the `GCAPS2_SYNCTIMER` callback. If it is coarser than about 20 ms, replace step 3 with a kernel timer and DPC in the miniport (direct `ntoskrnl.exe` imports).
+**Rejected: display-side throttle plus GDI's sync timer.** An earlier version of this section had the display driver hold back rectangles drawn within 8 ms of its last flush and rely on `DrvSynchronizeSurface` with `DSS_TIMER_EVENT` (`GCAPS2_SYNCTIMER`) to send them. Measured in the XP SP3 test guest under QEMU TCG, that timer fired 64 times in 4,781 ms, about 75 ms apart, so a held-back rectangle could wait that long. Two details from that experiment, in case the sync path is ever wanted again: GDI only calls `DrvSynchronizeSurface` if `HOOK_SYNCHRONIZE` is among the surface's hook flags, and it also calls it with `fl` 0 before touching the surface directly.
+
+**Not yet observed:** the merge in step 3 under real load. In keystroke-driven tests the host answered every flush before the next request arrived, so requests and submissions were equal.
 
 ## 9. Display driver
 
@@ -211,13 +212,12 @@ All of step 4 and 5 run under one spin lock, using preallocated request and resp
 | Function | Notes |
 |---|---|
 | `DrvEnableDriver`, `DrvDisableDriver` | Returns the function table |
-| `DrvEnablePDEV`, `DrvCompletePDEV`, `DrvDisablePDEV` | Fills `GDIINFO` and `DEVINFO`: `BMF_32BPP`, `GCAPS2_ALPHACURSOR`, `GCAPS2_SYNCTIMER`, `GCAPS2_SYNCFLUSH` |
+| `DrvEnablePDEV`, `DrvCompletePDEV`, `DrvDisablePDEV` | Fills `GDIINFO` and `DEVINFO`: `BMF_32BPP`, `GCAPS2_ALPHACURSOR` |
 | `DrvGetModes` | From the miniport's mode list |
 | `DrvEnableSurface`, `DrvDisableSurface` | Sets the mode, obtains the framebuffer address, creates and associates the surface (9.2) |
 | `DrvAssertMode` | `FALSE`: reset device. `TRUE`: replay mode and cursor |
 | `DrvResetPDEV` | Carries cursor state across a mode change |
 | `DrvSetPointerShape`, `DrvMovePointer` | Section 9.4 |
-| `DrvSynchronizeSurface` | Section 8, step 3 |
 | `DrvEscape` | Private codes for the resize helper |
 | `DrvGetDirectDrawInfo`, `DrvEnableDirectDraw`, `DrvDisableDirectDraw` | Stage 5 |
 
@@ -229,7 +229,7 @@ Create a device-managed surface with `EngCreateDeviceSurface`, then call `EngMod
 
 ### 9.3 Drawing hooks
 
-Every hook does the same three things: check that the destination is the primary surface, call the `Eng*` counterpart, and on success merge the bounds into the dirty rectangle (clipped to the screen).
+Every hook does the same three things: check that the destination is the primary surface, call the `Eng*` counterpart, and on success send the bounds (clipped to the screen) to the miniport as in section 8.
 
 | Hook flag | Entry point | Punt to | Bounds source |
 |---|---|---|---|
@@ -284,7 +284,7 @@ One spin lock per virtqueue. `controlq` carries at most one flush pair, one curs
 
 ## 11. Open questions
 
-1. `GCAPS2_SYNCTIMER` period on XP SP3 (section 8).
+1. ~~`GCAPS2_SYNCTIMER` period on XP SP3 (section 8).~~ Answered: about 75 ms in the test guest, so the sync timer is not used.
 2. Whether a system-space framebuffer is acceptable to win32k, and the correct surface-creation pattern (sections 7 and 9.2).
 3. Whether a virtio reset reliably returns `virtio-vga` to VGA mode, including for full-screen DOS sessions (section 5.7).
 4. Cursor alpha premultiplication and whether `UPDATE_CURSOR` snapshots the resource (sections 5.4 and 9.4).
