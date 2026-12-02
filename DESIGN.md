@@ -1,12 +1,14 @@
 # virtio-gpu XPDM driver for Windows XP: design
 
-2026-12-01 · Status: partly implemented; section 1.1 says what exists
+2026-12-02 · Status: sections 1 to 11 implemented, with the gaps section 1.1 lists; section 12 is a plan
 
 ## 1. Summary
 
 A two-part XPDM driver (video miniport plus GDI display driver) that drives QEMU's `virtio-vga` device from a 32-bit Windows XP guest. The guest renders with GDI's own software routines into a RAM framebuffer; the driver tracks dirty rectangles and pushes them to the host, and uses the device's cursor queue for a hardware pointer.
 
 **In scope:** one scanout, 32bpp, arbitrary resolutions, hardware cursor, host-driven resize, a no-acceleration DirectDraw stub.
+
+**Planned:** DirectDraw acceleration for video and animation (section 12).
 
 **Out of scope:** 3D (virgl), 8/16bpp modes, multi-monitor, XP x64, blob resources.
 
@@ -333,7 +335,7 @@ Clear the unused part of the 64×64 buffer to transparent on every shape change.
 
 ### 9.5 DirectDraw
 
-The driver reports no hardware capabilities, no off-screen heaps and no FourCC formats, so DirectDraw emulates every operation. It provides three callbacks:
+The driver reports no hardware capabilities, no off-screen heaps and no FourCC formats, so DirectDraw emulates every operation. Section 12 is the plan for changing that. It provides three callbacks:
 
 | Callback | Purpose |
 |---|---|
@@ -367,7 +369,99 @@ One spin lock covers both virtqueues, the request buffers and the flush and curs
 5. ~~BAR layout of `virtio-vga` and whether any videoprt access-range claim conflicts with the VGA resources that `vga.sys` or `vgapnp.sys` already hold.~~ Answered: layout in section 3; claiming the PCI resources with `VgaCompatible` 0 in the INF coexists with the VGA side, and XP falls back to VGA if the miniport fails to start.
 6. ~~Which older `kvm-guest-drivers-windows` tag has the modern-transport `VirtIO` library still building with WDK 7.1.~~ Moot: the transport was written directly (section 3).
 
-## 12. References
+## 12. DirectDraw acceleration (planned)
+
+Nothing in this section is implemented. It is the plan for going beyond the stub in 9.5, aimed at video playback and animation as well as office use.
+
+### 12.1 Constraint
+
+virtio-gpu in 2D mode can copy guest memory into a host resource and present it, and nothing else: no host-side blit, scaling, overlay plane or vertical blank, and as far as is known no YUV resource formats (**Verify**: the format list is in QEMU's `virtio-gpu-pixman.h`, not yet read). Every DirectDraw operation the driver claims is therefore software running in the guest. The gains come from three places: applications pick their fast paths when the capabilities are present, the driver can convert and scale video in one pass straight into the memory the host copies from, and a flip or an overlay can be shown by changing where the host copies from instead of copying in the guest.
+
+### 12.2 Features
+
+| Feature | Plan | Value for video and animation |
+|---|---|---|
+| Off-screen video-memory heap | Yes; everything below needs it | None alone; some applications refuse to run without it |
+| `DdBlt`: copy, colour fill, stretch, source colour key | Yes | Small; DirectDraw's emulation already blits at about memory-copy speed |
+| FourCC surfaces (YUY2, UYVY, YV12) with a converting, stretching `DdBlt` | Yes | High: replaces conversion to RGB in the application followed by `EngStretchBlt` |
+| Overlay with destination colour key | Yes, after the FourCC blit | High: the older Video Renderer and most players of the period prefer it |
+| Page flipping | Yes | Medium: mostly full-screen exclusive applications, many of which also want 16bpp (out of scope) |
+| Vertical blank, scan line and flip status | Faked from the clock | Low: satisfies renderers that pace on them |
+| DXVA decoding, Direct3D, colour controls, video ports | No | The host offers nothing to build them on |
+
+### 12.3 Video memory
+
+One block of guest memory backs resource 1 and is mapped into DirectDraw applications as a whole:
+
+| Region | Size | Use |
+|---|---|---|
+| Primary | 9.2 MB (1920×1200×4) | The GDI framebuffer, at offset 0 as now |
+| Heap | 24 MB (tunable) | Off-screen, FourCC and back-buffer surfaces, handed to DirectDraw as one linear `VIDEOMEMORY` heap |
+| Composite | 9.2 MB | What the host copies from while an overlay is shown (12.6) |
+
+- **Allocation.** About 42 MB of nonpaged memory is too much for pool, and the contiguous request already fails at 9.2 MB (section 7). The plan is `MmAllocatePagesForMdl` plus a system-space mapping, with the entry list built from the MDL's page array. **Verify** that both calls are usable from the miniport and that XP SP3 with 1 GB can supply the pages at boot.
+- **Backing entries.** 42 MB is at most 10,400 single-page entries, under QEMU's limit of 16,384. The entry array in the DMA block grows to match.
+- **Pitch.** Any surface that is ever shown (a back buffer, the composite) must have the resource's stride, `width × 4`, because the host steps through its source at that stride (12.8). **Verify** that a linear heap gives a screen-width 32bpp surface exactly that pitch; if not, the driver allocates such surfaces itself in `DdCreateSurface`.
+- **Mode changes.** Surfaces are lost on a mode change as usual; the regions do not move.
+
+### 12.4 Transfer source
+
+The one new mechanism in the miniport: a source offset, set by a private IOCTL, added to the offset of every `TRANSFER_TO_HOST_2D` for resource 1. It is 0 normally, the composite region's offset while an overlay is shown, and a back buffer's offset while a flipped surface is visible. The rectangle and the destination in the host resource do not change; only where the pixels are read from does.
+
+Setting it queues a flush of the affected area (the whole screen for a flip). It is reset to 0 at mode set, at device reset and when DirectDraw is disabled.
+
+### 12.5 Surfaces, locks and blits
+
+- **Callbacks added:** `DdCanCreateSurface`, `DdCreateSurface` (to set the pitch and size of FourCC surfaces and let the heap place them), `DdBlt`, `DdFlip`, `DdSetColorKey`, `DdUpdateOverlay`, `DdSetOverlayPosition`, `DdWaitForVerticalBlank`, `DdGetScanLine`, `DdGetBltStatus`, `DdGetFlipStatus`, and `DdGetDriverInfo` for the NT callbacks (`DdFlipToGDISurface`, `DdFreeDriverMemory`).
+- **Locks.** A lock on an off-screen surface flushes nothing. A lock on whatever is visible (the primary, or a flipped-to back buffer) is tracked and flushed at unlock as in 9.5. An unlock of a visible overlay surface redraws the overlay (12.6).
+- **`DdBlt`.** Handles colour fill, same-format copy, stretch, source colour key, and FourCC to RGB with stretch. Only the capability bits for cases that are implemented are set, since a claimed capability cannot be handed back to the emulation layer. A blit whose destination is visible ends with one flush of the destination rectangle.
+- **FourCC conversion.** BT.601 integer arithmetic, nearest-neighbour or bilinear scaling, written directly into the destination. A scalar version first. An MMX or SSE2 version needs `EngSaveFloatingPointState` around it (**Verify** that this covers MMX and SSE registers on XP SP3, and what it costs per call).
+
+### 12.6 Overlay
+
+One overlay, destination colour key only.
+
+1. `DdUpdateOverlay` (show) records the source surface, source and destination rectangles and key colour, fills the composite region from the primary, and sets the transfer source to the composite.
+2. While it is shown, every flush from the display driver first copies its dirty rectangle from the primary to the composite. Inside the overlay's destination rectangle, pixels equal to the key colour are replaced with converted, scaled video.
+3. A new video frame (an unlock or flip of the overlay surface) redoes step 2 for the destination rectangle and flushes it.
+4. Hide sets the transfer source back to 0 and flushes the rectangle.
+
+The GDI framebuffer is never written, so nothing has to be restored when the overlay moves or hides. The cost while an overlay is shown is one extra guest copy of each dirty rectangle, plus the conversion once per frame.
+
+### 12.7 Flip and timing
+
+- **Flip.** `DdFlip` sets the transfer source to the new front buffer's offset, which queues a full-screen flush. Nothing is copied in the guest and `SET_SCANOUT` is not involved. `DdFlipToGDISurface` and the end of exclusive mode set it back to 0.
+- **Drawing while flipped.** GDI does not draw to the screen in exclusive mode. If a hooked call arrives anyway, its flush re-sends that rectangle of the visible buffer, which is harmless.
+- **Flush hold-off.** Flips and overlay frames go through the same hold-off as every other flush (section 8), so presentation is capped at the clock-tick rate, about 64 a second. That is above normal video frame rates.
+- **Timing calls.** `DdWaitForVerticalBlank`, `DdGetScanLine` and `DdGetFlipStatus` are answered from the system time as if the display refreshed 60 times a second. There is no tearing to avoid; these exist so that callers which pace on them keep working.
+
+### 12.8 Host behaviour this relies on
+
+**Confirmed** by reading QEMU's `hw/display/virtio-gpu.c` on its master branch on 2026-12-02 (not the 11.1 tag that is installed, and not yet tried in a guest):
+
+- `TRANSFER_TO_HOST_2D` uses the guest's `offset` directly as a byte offset into the backing, and takes successive rows at the host image's stride. A full-width transfer is one copy of `stride × height` bytes from that offset.
+- The offset is not checked against the image size or the backing size; only the rectangle is checked against the resource's width and height. An offset beyond the first `width × height × 4` bytes is read like any other.
+- `RESOURCE_ATTACH_BACKING` does not compare the backing's size with the resource's, so more memory than the image needs can be attached. The entry limit is 16,384.
+- `RESOURCE_FLUSH` copies nothing; it tells the console which rectangle changed, during the command.
+
+Not confirmed: what happens if a transfer runs past the end of the backing (the copy's return value is ignored in that file; the plan never does this), and that a later QEMU will not add an offset check. If one appears, flip falls back to one resource per buffer with `SET_SCANOUT`, and the overlay to compositing in a region that starts at offset 0.
+
+### 12.9 Order of work
+
+1. Add playback and blit frame-rate workloads to `ddtest bench`, so each step below has a before and after.
+2. Video memory block, heap, transfer source, lock tracking for off-screen surfaces, plain `DdBlt`.
+3. FourCC surfaces and the converting blit.
+4. Overlay.
+5. Flip and the timing calls.
+
+### 12.10 To verify
+
+1. Which capability bits VMR-7 and the older Video Renderer need before they choose off-screen FourCC surfaces or an overlay over drawing through GDI. Test with real players in the guest.
+2. The allocation, pitch and floating-point items marked in 12.3 and 12.5.
+3. Whether scalar conversion is fast enough at DVD and 720p sizes. TCG makes guest CPU work look expensive and the host round trip cheap, the reverse of the hardware-virtualized guest this is meant for, so judge on such a guest if one is available.
+4. That the transfer-source trick works on QEMU 11.1 in practice: a test that sets a nonzero source and compares host screenshots.
+
+## 13. References
 
 - Virtio 1.2 specification, section 4.1 (PCI transport) and section 5.7 (GPU device).
 - Linux `include/uapi/linux/virtio_gpu.h` for constants and structs; `drivers/gpu/drm/virtio/` for a working guest.
