@@ -122,7 +122,7 @@ Get-DriverLog -Brief | Select-Object -Last 5
 - DirectDraw applications that need 16-bit colour do not run, which includes `dxdiag`'s full-screen DirectDraw test and many older full-screen games. The driver offers 32bpp modes only; `dxdiag`'s windowed tests pass.
 - The miniport merges flush requests that arrive while one is in flight, but under emulation the host is nearly always faster than the guest: one merge in about 40,000 flushes. That path has had very little exercise.
 - `DrvResetPDEV` is not implemented. The miniport replays the cursor after a mode change, which may make it unnecessary.
-- Whether QEMU's display front ends expect premultiplied cursor alpha has not been checked; the driver passes XP's alpha cursors through unchanged.
+- Alpha cursors are converted from XP's premultiplied pixels to straight alpha for QEMU. The difference has not been checked on screen: XP's stock cursors look the same either way, so it would take a cursor with partly transparent coloured pixels.
 - Seen once and not reproduced: after a resolution change the hardware cursor vanished until the next cursor-shape change. The guest was not hiding it, so QEMU's window is the suspect.
 
 ## Licence

@@ -303,7 +303,7 @@ Rules for bounds:
 | Input | Handling |
 |---|---|
 | Larger than 64×64 | Decline |
-| `SPS_ALPHA` (32bpp with alpha) | Copy into the BGRA buffer. **Verify** whether the host expects premultiplied alpha |
+| `SPS_ALPHA` (32bpp with alpha) | Convert from premultiplied to straight alpha into the BGRA buffer. GDI documents these pointers as premultiplied; QEMU passes cursor pixels unchanged to its front ends, and SDL and GTK take straight alpha |
 | Colour (`psoColor` plus AND mask) | Translate through `pxlo` to 32bpp; alpha 0 where the AND bit is 1, else 255 |
 | Monochrome (`psoMask` only, AND rows then XOR rows) | AND 0, XOR 0: opaque black. AND 0, XOR 1: opaque white. AND 1, XOR 0: transparent |
 | Monochrome with any AND 1, XOR 1 pixel (invert) | Not expressible in ARGB. First version: decline. Later: approximate with a black pixel and white outline so the I-beam stays on the hardware path |
@@ -344,7 +344,7 @@ One spin lock covers both virtqueues, the request buffers and the flush and curs
 1. ~~`GCAPS2_SYNCTIMER` period on XP SP3 (section 8).~~ Answered: about 75 ms in the test guest, so the sync timer is not used.
 2. ~~Whether a system-space framebuffer is acceptable to win32k, and the correct surface-creation pattern (sections 7 and 9.2).~~ Answered: yes, with the `iType` caveat in 9.2.
 3. ~~Whether a virtio reset reliably returns `virtio-vga` to VGA mode, including for full-screen DOS sessions (section 5.7).~~ Answered: yes, for full-screen text and for the bugcheck screen.
-4. Cursor alpha premultiplication (section 9.4). Still open. The snapshot half of this question is answered: `UPDATE_CURSOR` does snapshot the resource (section 5.4). QEMU's device code copies the 32-bit pixels unchanged, so how alpha is read is decided by each QEMU display front end, which has not been checked.
+4. ~~Cursor alpha premultiplication and whether `UPDATE_CURSOR` snapshots the resource (sections 5.4 and 9.4).~~ Answered. `UPDATE_CURSOR` snapshots the resource. For alpha: neither QEMU's device code nor its front ends (`ui/sdl2.c`, `ui/gtk.c`, VNC, SPICE, D-Bus) convert cursor pixels or mention premultiplication; they hand the words to the display library. XP supplies premultiplied pixels (documented for `DrvSetPointerShape`), and SDL surfaces and GdkPixbuf use straight alpha, so the display driver converts. Two caveats: the straight-alpha reading of SDL and GdkPixbuf is from general knowledge of those libraries, not from a page that states it, and the result has not been compared on screen, since XP's stock cursors only have partly transparent pixels in their black shadows, which look the same either way. GTK also reads the bytes as RGBA where SDL reads BGRA, a QEMU inconsistency that no guest can fix.
 5. ~~BAR layout of `virtio-vga` and whether any videoprt access-range claim conflicts with the VGA resources that `vga.sys` or `vgapnp.sys` already hold.~~ Answered: layout in section 3; claiming the PCI resources with `VgaCompatible` 0 in the INF coexists with the VGA side, and XP falls back to VGA if the miniport fails to start.
 6. ~~Which older `kvm-guest-drivers-windows` tag has the modern-transport `VirtIO` library still building with WDK 7.1.~~ Moot: the transport was written directly (section 3).
 

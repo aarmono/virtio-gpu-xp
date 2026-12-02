@@ -143,8 +143,43 @@ bReadPixel(
 }
 
 /*
- * Colour pointer. With bAlpha the source is 32bpp with per-pixel alpha and is
- * copied as it is. Otherwise each pixel is translated to the screen format
+ * GDI's alpha pointers are premultiplied: each colour channel has already
+ * been scaled by the pixel's alpha. QEMU hands cursor pixels unchanged to its
+ * display front ends (SDL, GTK), which take straight alpha, so undo the
+ * scaling. Without this, partly transparent coloured pixels come out darker
+ * than they should; black shadows look the same either way.
+ */
+static ULONG
+ulStraightAlpha(
+    ULONG ulPixel
+    )
+{
+    ULONG ulAlpha = ulPixel >> 24;
+    ULONG ulResult;
+    ULONG ulChannel;
+    INT iShift;
+
+    if (ulAlpha == 0) {
+        return CLEAR_PIXEL;
+    }
+    if (ulAlpha == 255) {
+        return ulPixel;
+    }
+
+    ulResult = ulAlpha << 24;
+    for (iShift = 0; iShift <= 16; iShift += 8) {
+        ulChannel = (((ulPixel >> iShift) & 0xFF) * 255 + ulAlpha / 2) / ulAlpha;
+        if (ulChannel > 255) {
+            ulChannel = 255;
+        }
+        ulResult |= ulChannel << iShift;
+    }
+    return ulResult;
+}
+
+/*
+ * Colour pointer. With bAlpha the source is 32bpp BGRA with premultiplied
+ * per-pixel alpha, converted to straight alpha. Otherwise each pixel is translated to the screen format
  * and made opaque, or transparent where the AND mask bit is set.
  */
 static BOOL
@@ -187,7 +222,9 @@ bConvertColor(
         ULONG *pulDst = pulCursorRow(ppdev, y);
 
         if (bAlpha) {
-            memcpy(pulDst, pjSrc, cx * 4);
+            for (x = 0; x < cx; x++) {
+                pulDst[x] = ulStraightAlpha(((const ULONG *)pjSrc)[x]);
+            }
             continue;
         }
 
