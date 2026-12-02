@@ -242,7 +242,7 @@ Steps 3 and 4 run under one spin lock, using preallocated request and response b
 
 **Rejected: display-side throttle plus GDI's sync timer.** An earlier version of this section had the display driver hold back rectangles drawn within 8 ms of its last flush and rely on `DrvSynchronizeSurface` with `DSS_TIMER_EVENT` (`GCAPS2_SYNCTIMER`) to send them. Measured in the XP SP3 test guest under QEMU TCG, that timer fired 64 times in 4,781 ms, about 75 ms apart, so a held-back rectangle could wait that long. Two details from that experiment, in case the sync path is ever wanted again: GDI only calls `DrvSynchronizeSurface` if `HOOK_SYNCHRONIZE` is among the surface's hook flags, and it also calls it with `fl` 0 before touching the surface directly.
 
-**Merging is rare in practice.** Under QEMU TCG the host answers a flush before the guest's next drawing call arrives. Scrolling a console for 45 seconds produced about 19,000 requests and the same number of submissions. `ddtest burst` (3,000 full-screen lock and unlock cycles, about seven flushes each) produced one merged request in about 20,700. So the merge path has run, without error, but only once; a faster guest (hardware virtualization) would hit it more often.
+**Merging is rare in practice.** Under QEMU TCG the host answers a flush before the guest's next drawing call arrives. Scrolling a console for 45 seconds produced about 19,000 requests and the same number of submissions. `ddtest burst` (3,000 full-screen lock and unlock cycles) produced one merged request in about 20,700. So the merge path has run, without error, but only once; a faster guest (hardware virtualization) would hit it more often.
 
 ## 9. Display driver
 
@@ -326,6 +326,8 @@ The driver reports no hardware capabilities, no off-screen heaps and no FourCC f
 | `DdUnlock` | Sends the lock rectangle to the miniport as in section 8. Returns not-handled |
 
 The lock tracking is what makes this correct: an application writing through the mapping bypasses the drawing hooks, so without it nothing would be flushed.
+
+**Flushes per lock.** The driver sends one flush per lock and unlock of the primary. More can appear in the counters, and they are GDI's: around every primary lock it removes layered windows (sprites) from the screen and redraws them afterwards, through the drawing hooks. With XP's "Your computer might be at risk" balloon up, each `ddtest burst` cycle made seven flushes (the balloon's body and two shadow strips, removed and redrawn, plus the driver's own) and the run took 47.9 s; with the balloon closed it made one and took 6.3 s. DirectDraw also calls `DdLock` and `DdUnlock` twice per application lock; the second unlock finds nothing recorded and sends nothing.
 
 **Observed:** `tools/ddtest` locks a 320×200 area of the primary, fills it with stripes and unlocks; the stripes appear in the host's scanout, and repeated runs map and unmap cleanly.
 
