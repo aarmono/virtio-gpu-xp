@@ -10,7 +10,7 @@ It is a hobby-grade driver that has only been run in one test guest. It is unsig
 - Dirty-rectangle updates, sent asynchronously and batched at most once per guest clock tick.
 - Hardware cursor for monochrome, colour and alpha shapes. Cursors that invert the screen (the text I-beam) are drawn black with a white outline instead.
 - Host-driven resize: resize the QEMU window and the guest desktop follows.
-- DirectDraw with no acceleration, including direct access to the primary surface.
+- DirectDraw with direct access to the primary surface, a 24 MB off-screen heap in guest memory, and colour fill, copy, stretch and source-colour-key blits done by the driver. FourCC video surfaces, overlays and page flipping are planned (DESIGN.md section 12).
 - Full-screen text consoles, hibernate and resume, and the bugcheck screen.
 
 Not supported: 3D, 8bpp and 16bpp modes, more than one monitor, XP x64.
@@ -25,7 +25,7 @@ Not supported: 3D, 8bpp and 16bpp modes, more than one monitor, XP x64.
 | `display\` | `viogpud.dll` | GDI display driver: surface, drawing hooks, pointer, DirectDraw |
 | `tools\viogpusvc\` | `viogpusvc.exe` | Resize helper, started at logon |
 | `tools\drvinst\` | `drvinst.exe` | Installs the driver in the guest without the hardware wizard |
-| `tools\ddtest\` | `ddtest.exe` | DirectDraw test: draws a striped block through a locked primary surface; `ddtest burst` hammers lock and unlock; `ddtest paths` draws GDI lines and shapes to check their dirty rectangles; `ddtest bench` times three workloads with the flush hold-off off and on |
+| `tools\ddtest\` | `ddtest.exe` | DirectDraw test: draws a striped block through a locked primary surface; `ddtest burst` hammers lock and unlock; `ddtest paths` draws GDI lines and shapes to check their dirty rectangles; `ddtest bench` times three workloads with the flush hold-off off and on; `ddtest frames` times DirectDraw blits and video playback and checks the blits' pixels; `ddtest source` shows a video-memory surface by moving the transfer source (checked display driver only) |
 | `inc\` | | Private IOCTLs shared by the drivers and the helper |
 | `scripts\` | | Guest management and test helpers |
 

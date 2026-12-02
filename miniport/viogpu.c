@@ -19,8 +19,11 @@
  * display driver, acknowledges the event, re-reads the display info and adds
  * the new size to the mode list.
  *
- * DirectDraw (DESIGN.md section 7): IOCTL_VIDEO_SHARE_VIDEO_MEMORY maps the
- * framebuffer into the calling process through an MDL.
+ * DirectDraw (DESIGN.md sections 7 and 12): video memory is the framebuffer
+ * plus an off-screen heap and an overlay composite region, all backing
+ * resource 1. IOCTL_VIDEO_SHARE_VIDEO_MEMORY maps it into the calling process
+ * through an MDL, and IOCTL_VIOGPU_SET_SOURCE chooses which screen-sized
+ * region of it the host reads.
  */
 
 #include "dderror.h"
@@ -53,6 +56,31 @@ __declspec(dllimport) PVOID __stdcall MmMapLockedPagesSpecifyCache(PVOID Mdl, CC
 __declspec(dllimport) VOID __stdcall MmUnmapLockedPages(PVOID BaseAddress, PVOID Mdl);
 
 /*
+ * Video memory for DirectDraw (DESIGN.md 12.3) is too large for pool, so it
+ * comes as loose pages described by an MDL and mapped into system space.
+ */
+__declspec(dllimport) PVOID __stdcall MmAllocatePagesForMdl(PHYSICAL_ADDRESS LowAddress,
+                                                            PHYSICAL_ADDRESS HighAddress,
+                                                            PHYSICAL_ADDRESS SkipBytes,
+                                                            SIZE_T TotalBytes);
+__declspec(dllimport) VOID __stdcall MmFreePagesFromMdl(PVOID Mdl);
+__declspec(dllimport) VOID __stdcall ExFreePool(PVOID P);
+
+/* The start of an x86 MDL, for the byte count MmAllocatePagesForMdl achieved. */
+typedef struct _VIOGPU_MDL_HEADER {
+    PVOID Next;
+    SHORT Size;
+    SHORT MdlFlags;
+    PVOID Process;
+    PVOID MappedSystemVa;
+    PVOID StartVa;
+    ULONG ByteCount;
+    ULONG ByteOffset;
+} VIOGPU_MDL_HEADER;
+
+#define VIOGPU_KERNEL_MODE          0       /* KPROCESSOR_MODE KernelMode */
+
+/*
  * Nor a one-shot timer shorter than a second, which the flush hold-off needs
  * (DESIGN.md section 8). KTIMER and KDPC are opaque here for the same reason
  * as the MDL; on 32-bit XP they are 40 and 32 bytes.
@@ -79,14 +107,26 @@ __declspec(dllimport) BOOLEAN __stdcall KeSetTimer(PVOID Timer, LARGE_INTEGER Du
 #define VIOGPU_FB_RESOURCE      1
 #define VIOGPU_NO_MODE          0xFFFFFFFF
 
+/*
+ * Video memory (DESIGN.md 12.3): the primary region (the GDI framebuffer),
+ * then DirectDraw's off-screen heap, then the overlay composite. All of it
+ * backs resource 1. If it cannot be had, the primary region alone is
+ * allocated as before and DirectDraw gets no heap.
+ */
+#define VIOGPU_HEAP_BYTES       (24 * 1024 * 1024)
+#define VIOGPU_COMPOSITE_BYTES  VIOGPU_FB_BYTES
+#define VIOGPU_VRAM_BYTES       (VIOGPU_FB_BYTES + VIOGPU_HEAP_BYTES + VIOGPU_COMPOSITE_BYTES)
+C_ASSERT(VIOGPU_HEAP_BYTES % 4096 == 0);
+
 /* Ring layout inside a queue's page. */
 #define VIOGPU_AVAIL_OFFSET     (VIOGPU_QUEUE_SIZE * sizeof(VRING_DESC))
 #define VIOGPU_USED_OFFSET      1160
 C_ASSERT(VIOGPU_AVAIL_OFFSET + 4 + 2 * VIOGPU_QUEUE_SIZE + 2 <= VIOGPU_USED_OFFSET);
 C_ASSERT(VIOGPU_USED_OFFSET + 4 + 8 * VIOGPU_QUEUE_SIZE + 2 <= VIOGPU_PAGE_SIZE);
 
-/* One backing entry per framebuffer page in the worst case. */
-#define VIOGPU_MAX_ENTRIES      (VIOGPU_FB_BYTES / VIOGPU_PAGE_SIZE)
+/* One backing entry per video memory page in the worst case; QEMU takes 16384. */
+#define VIOGPU_MAX_ENTRIES      (VIOGPU_VRAM_BYTES / VIOGPU_PAGE_SIZE)
+C_ASSERT(VIOGPU_MAX_ENTRIES <= 16384);
 #define VIOGPU_ENTRY_BYTES      (VIOGPU_MAX_ENTRIES * sizeof(VIRTIO_GPU_MEM_ENTRY))
 C_ASSERT(VIOGPU_FB_BYTES % VIOGPU_PAGE_SIZE == 0);
 
@@ -230,8 +270,10 @@ typedef struct _VIOGPU_DEVICE_EXTENSION {
     ULONG CursorHotX;
     ULONG CursorHotY;
 
-    PUCHAR FrameBuffer;
+    PUCHAR FrameBuffer;         /* video memory: the primary region first */
     PVOID FrameBufferMdl;       /* for user-mode mappings; NULL if it could not be built */
+    ULONG VramBytes;            /* VIOGPU_VRAM_BYTES, or VIOGPU_FB_BYTES without a heap */
+    ULONG SourceOffset;         /* added to every transfer's offset (12.4); guarded by Lock */
     VIRTIO_GPU_MEM_ENTRY *Entries;  /* physical runs backing FrameBuffer */
     ULONGLONG EntriesPa;
     ULONG NumEntries;
@@ -346,6 +388,7 @@ ViogpuResetDevice(
      */
     Ext->FlushInFlight = 0;
     Ext->NumPending = 0;
+    Ext->SourceOffset = 0;
 
     /* The host forgets the cursor; CursorShapeValid lets mode set replay it. */
     Ext->CursorResourceCreated = FALSE;
@@ -540,7 +583,8 @@ ViogpuSubmitPendingFlush(
         VideoPortZeroMemory(transfer, sizeof(*transfer));
         transfer->Hdr.Type = VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D;
         transfer->Rect = rect;
-        transfer->Offset = (ULONGLONG)rect.Y * stride + (ULONGLONG)rect.X * 4;
+        /* SourceOffset picks which screen-sized region the host reads (12.4). */
+        transfer->Offset = Ext->SourceOffset + (ULONGLONG)rect.Y * stride + (ULONGLONG)rect.X * 4;
         transfer->ResourceId = VIOGPU_FB_RESOURCE;
 
         VideoPortZeroMemory(flush, sizeof(*flush));
@@ -947,6 +991,44 @@ ViogpuQueueFlush(
     ViogpuAddPending(Ext, &rect);
     ViogpuTrySubmitFlush(Ext);
     VideoPortReleaseSpinLock(Ext, Ext->Lock, irql);
+}
+
+/*
+ * IOCTL_VIOGPU_SET_SOURCE (DESIGN.md 12.4): from now on the host reads the
+ * screen from Offset bytes into video memory, at the screen's own stride.
+ * The whole screen is queued for sending. Refused if the screen would run
+ * past the end of video memory or no mode is set.
+ */
+static BOOLEAN
+ViogpuSetSource(
+    PVIOGPU_DEVICE_EXTENSION Ext,
+    ULONG Offset
+    )
+{
+    VIOGPU_RECT rect;
+    ULONG screenBytes;
+    BOOLEAN ok = FALSE;
+    UCHAR irql;
+
+    VideoPortAcquireSpinLock(Ext, Ext->Lock, &irql);
+    if (Ext->ModeActive) {
+        rect.Left = 0;
+        rect.Top = 0;
+        rect.Right = Ext->Modes[Ext->CurrentMode].Width;
+        rect.Bottom = Ext->Modes[Ext->CurrentMode].Height;
+        screenBytes = (ULONG)rect.Right * (ULONG)rect.Bottom * 4;
+        if ((Offset & 3) == 0 && Offset <= Ext->VramBytes && screenBytes <= Ext->VramBytes - Offset) {
+            Ext->SourceOffset = Offset;
+            Ext->FlushRequests++;
+            ViogpuAddPending(Ext, &rect);
+            ViogpuTrySubmitFlush(Ext);
+            ok = TRUE;
+        }
+    }
+    VideoPortReleaseSpinLock(Ext, Ext->Lock, irql);
+
+    ViogpuLog(("set source %x: %s\n", Offset, ok ? "done" : "refused"));
+    return ok;
 }
 
 /* IOCTL_VIOGPU_FLUSH_CONTROL: report the counters; optionally set the hold-off. */
@@ -1485,6 +1567,7 @@ ViogpuSetMode(
     VideoPortAcquireSpinLock(Ext, Ext->Lock, &irql);
     Ext->ModeActive = FALSE;
     Ext->NumPending = 0;
+    Ext->SourceOffset = 0;
     VideoPortReleaseSpinLock(Ext, Ext->Lock, irql);
 
     /* A reset (text mode, power) leaves the device needing bring-up again. */
@@ -1553,7 +1636,7 @@ ViogpuSetMode(
 
 /* ---- PCI discovery ------------------------------------------------------ */
 
-/* Describe the framebuffer as runs of physically adjacent pages. */
+/* Describe video memory as runs of physically adjacent pages. */
 static VOID
 ViogpuBuildBacking(
     PVIOGPU_DEVICE_EXTENSION Ext
@@ -1564,7 +1647,7 @@ ViogpuBuildBacking(
     ULONG offset;
     ULONG n = 0;
 
-    for (offset = 0; offset < VIOGPU_FB_BYTES; offset += VIOGPU_PAGE_SIZE) {
+    for (offset = 0; offset < Ext->VramBytes; offset += VIOGPU_PAGE_SIZE) {
         pa = (ULONGLONG)MmGetPhysicalAddress(Ext->FrameBuffer + offset).QuadPart;
         if (n > 0 && entries[n - 1].Addr + entries[n - 1].Length == pa) {
             entries[n - 1].Length += VIOGPU_PAGE_SIZE;
@@ -1576,6 +1659,67 @@ ViogpuBuildBacking(
         }
     }
     Ext->NumEntries = n;
+}
+
+/*
+ * Allocate video memory (DESIGN.md 7 and 12.3) and its MDL for user-mode
+ * mappings. First the full block as loose pages mapped into system space;
+ * failing that, the primary region alone, contiguous or from nonpaged pool.
+ */
+static BOOLEAN
+ViogpuAllocateVideoMemory(
+    PVIOGPU_DEVICE_EXTENSION Ext
+    )
+{
+    PHYSICAL_ADDRESS low;
+    PHYSICAL_ADDRESS high;
+    PHYSICAL_ADDRESS skip;
+    PVOID mdl;
+
+    low.QuadPart = 0;
+    high.QuadPart = 0xFFFFFFFF;
+    skip.QuadPart = 0;
+
+    mdl = MmAllocatePagesForMdl(low, high, skip, VIOGPU_VRAM_BYTES);
+    if (mdl != NULL) {
+        ULONG got = ((VIOGPU_MDL_HEADER *)mdl)->ByteCount;
+
+        if (got == VIOGPU_VRAM_BYTES) {
+            Ext->FrameBuffer = MmMapLockedPagesSpecifyCache(mdl, VIOGPU_KERNEL_MODE, VIOGPU_MM_CACHED,
+                                                            NULL, FALSE, VIOGPU_NORMAL_PAGE_PRIORITY);
+        }
+        if (Ext->FrameBuffer != NULL) {
+            Ext->FrameBufferMdl = mdl;
+            Ext->VramBytes = VIOGPU_VRAM_BYTES;
+            ViogpuLog(("video memory: %u bytes of pages, mapped at %p\n", got, Ext->FrameBuffer));
+            return TRUE;
+        }
+        ViogpuLog(("video memory: got %u of %u bytes, mapping %s\n", got, VIOGPU_VRAM_BYTES,
+                   got == VIOGPU_VRAM_BYTES ? "failed" : "not tried"));
+        MmFreePagesFromMdl(mdl);
+        ExFreePool(mdl);
+    } else {
+        ViogpuLog(("video memory: MmAllocatePagesForMdl failed\n"));
+    }
+
+    /*
+     * The primary region alone. (In the XP SP3 test guest the 9.2 MB
+     * contiguous request fails even at boot; the pool allocation succeeds and
+     * has so far come back as a single physical run anyway.)
+     */
+    Ext->VramBytes = VIOGPU_FB_BYTES;
+    Ext->FrameBuffer = VideoPortAllocateContiguousMemory(Ext, VIOGPU_FB_BYTES, high);
+    if (Ext->FrameBuffer == NULL) {
+        Ext->FrameBuffer = VideoPortAllocatePool(Ext, VpNonPagedPool, VIOGPU_FB_BYTES, 'ugoV');
+    }
+    if (Ext->FrameBuffer == NULL) {
+        return FALSE;
+    }
+    Ext->FrameBufferMdl = IoAllocateMdl(Ext->FrameBuffer, VIOGPU_FB_BYTES, FALSE, FALSE, NULL);
+    if (Ext->FrameBufferMdl != NULL) {
+        MmBuildMdlForNonPagedPool(Ext->FrameBufferMdl);
+    }
+    return TRUE;
 }
 
 /* Map the structure a virtio PCI capability points at. */
@@ -1720,19 +1864,9 @@ ViogpuFindAdapter(
 
     highest.LowPart = 0xFFFFFFFF;
     highest.HighPart = 0;
-    /*
-     * DESIGN.md section 7: contiguous if possible, else nonpaged pool described
-     * page by page. (In the XP SP3 test guest the 9.2 MB contiguous request
-     * fails even at boot; the pool allocation succeeds and has so far come
-     * back as a single physical run anyway.)
-     */
     ext->Dma = VideoPortAllocateContiguousMemory(ext, VIOGPU_DMA_BYTES, highest);
-    ext->FrameBuffer = VideoPortAllocateContiguousMemory(ext, VIOGPU_FB_BYTES, highest);
-    if (ext->FrameBuffer == NULL) {
-        ext->FrameBuffer = VideoPortAllocatePool(ext, VpNonPagedPool, VIOGPU_FB_BYTES, 'ugoV');
-    }
     spinLockStatus = VideoPortCreateSpinLock(ext, &ext->Lock);
-    if (ext->Dma == NULL || ext->FrameBuffer == NULL || spinLockStatus != NO_ERROR) {
+    if (ext->Dma == NULL || !ViogpuAllocateVideoMemory(ext) || spinLockStatus != NO_ERROR) {
         ViogpuLog(("allocation failed: dma %p framebuffer %p spin lock status %u\n",
                    ext->Dma, ext->FrameBuffer, spinLockStatus));
         return ERROR_NOT_ENOUGH_MEMORY;
@@ -1754,14 +1888,12 @@ ViogpuFindAdapter(
     ext->CursorBufferPa = ext->DmaPa + VIOGPU_CURSOR_OFFSET;
     VideoPortZeroMemory(ext->CursorBuffer, VIOGPU_CURSOR_BYTES);
     ext->CurrentMode = VIOGPU_NO_MODE;
-    ext->FrameBufferMdl = IoAllocateMdl(ext->FrameBuffer, VIOGPU_FB_BYTES, FALSE, FALSE, NULL);
-    if (ext->FrameBufferMdl != NULL) {
-        MmBuildMdlForNonPagedPool(ext->FrameBufferMdl);
-    }
     ext->Entries = (VIRTIO_GPU_MEM_ENTRY *)(ext->Dma + VIOGPU_ENTRY_OFFSET);
     ext->EntriesPa = ext->DmaPa + VIOGPU_ENTRY_OFFSET;
     ViogpuBuildBacking(ext);
-    ViogpuLog(("framebuffer va %p in %u physical runs\n", ext->FrameBuffer, ext->NumEntries));
+    ViogpuLog(("video memory va %p, %u bytes in %u physical runs\n", ext->FrameBuffer,
+               ext->VramBytes, ext->NumEntries));
+    memorySize = ext->VramBytes;
 
     /*
      * Bring the device up here rather than in HwInitialize: videoprt can ask
@@ -2023,7 +2155,7 @@ ViogpuStartIO(
         }
         /* Nonpaged system memory: valid in every process and session. */
         out->VideoRamBase = ext->FrameBuffer;
-        out->VideoRamLength = VIOGPU_FB_BYTES;
+        out->VideoRamLength = ext->VramBytes;
         out->FrameBufferBase = ext->FrameBuffer;
         out->FrameBufferLength = VIOGPU_FB_BYTES;
         information = sizeof(*out);
@@ -2078,6 +2210,42 @@ ViogpuStartIO(
         holdOffMs = in->HoldOffMs;
         note = in->Note;
         ViogpuFlushControl(ext, holdOffMs, note, out);
+        information = sizeof(*out);
+        status = NO_ERROR;
+        break;
+    }
+
+    case IOCTL_VIOGPU_SET_SOURCE: {
+        ULONG *in = RequestPacket->InputBuffer;
+
+        if (RequestPacket->InputBufferLength < sizeof(*in)) {
+            status = ERROR_INSUFFICIENT_BUFFER;
+            break;
+        }
+        status = ViogpuSetSource(ext, *in) ? NO_ERROR : ERROR_INVALID_PARAMETER;
+        break;
+    }
+
+    case IOCTL_VIOGPU_GET_VIDEO_MEMORY: {
+        VIOGPU_VIDEO_MEMORY *out = RequestPacket->OutputBuffer;
+
+        if (RequestPacket->OutputBufferLength < sizeof(*out)) {
+            status = ERROR_INSUFFICIENT_BUFFER;
+            break;
+        }
+        out->TotalBytes = ext->VramBytes;
+        out->PrimaryBytes = VIOGPU_FB_BYTES;
+        if (ext->VramBytes == VIOGPU_VRAM_BYTES) {
+            out->HeapOffset = VIOGPU_FB_BYTES;
+            out->HeapBytes = VIOGPU_HEAP_BYTES;
+            out->CompositeOffset = VIOGPU_FB_BYTES + VIOGPU_HEAP_BYTES;
+            out->CompositeBytes = VIOGPU_COMPOSITE_BYTES;
+        } else {
+            out->HeapOffset = 0;
+            out->HeapBytes = 0;
+            out->CompositeOffset = 0;
+            out->CompositeBytes = 0;
+        }
         information = sizeof(*out);
         status = NO_ERROR;
         break;
@@ -2170,7 +2338,7 @@ ViogpuStartIO(
          * current process; that is the only process this can serve.
          */
         if (ext->FrameBufferMdl == NULL || in->ProcessHandle != VIOGPU_CURRENT_PROCESS ||
-            viewOffset > VIOGPU_FB_BYTES || viewSize > VIOGPU_FB_BYTES - viewOffset) {
+            viewOffset > ext->VramBytes || viewSize > ext->VramBytes - viewOffset) {
             ViogpuLog(("share video memory refused: process %p offset %u size %u\n",
                        in->ProcessHandle, viewOffset, viewSize));
             status = ERROR_INVALID_PARAMETER;
@@ -2191,7 +2359,7 @@ ViogpuStartIO(
             break;
         }
 
-        /* The whole framebuffer is mapped; the view starts ViewOffset into it. */
+        /* All of video memory is mapped; the view starts ViewOffset into it. */
         out->SharedViewOffset = viewOffset;
         out->SharedViewSize = viewSize;
         out->VirtualAddress = (PUCHAR)address + viewOffset;

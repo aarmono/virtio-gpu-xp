@@ -25,6 +25,9 @@
  * video playback from YUY2 frames. It reports where DirectDraw put each
  * surface and which path the video took, so runs before and after a driver
  * change can be compared.
+ *
+ * "ddtest source" shows a screen-sized video-memory surface by moving the
+ * miniport's transfer source to it, then moves it back (DESIGN.md 12.4).
  */
 
 #define INITGUID
@@ -332,12 +335,15 @@ CreateOffscreen(
     return surface;
 }
 
-/* "video" or "system", from where DirectDraw actually put the surface. */
+/* "video" or "system", from where DirectDraw actually put the surface, and its pitch. */
 static const char *
 SurfacePlace(
     LPDIRECTDRAWSURFACE7 surface
     )
 {
+    static char text[2][40];
+    static int next;
+    char *place = text[next++ & 1];
     DDSURFACEDESC2 desc;
 
     ZeroMemory(&desc, sizeof(desc));
@@ -345,7 +351,9 @@ SurfacePlace(
     if (FAILED(IDirectDrawSurface7_GetSurfaceDesc(surface, &desc))) {
         return "?";
     }
-    return (desc.ddsCaps.dwCaps & DDSCAPS_VIDEOMEMORY) ? "video" : "system";
+    wsprintfA(place, "%s memory, pitch %ld",
+              (desc.ddsCaps.dwCaps & DDSCAPS_VIDEOMEMORY) ? "video" : "system", desc.lPitch);
+    return place;
 }
 
 /* Lock a whole surface for writing; NULL on failure. */
@@ -500,6 +508,71 @@ CopyYuy2(
     }
 }
 
+/* A copy of a BLIT_WIDTH x BLIT_HEIGHT area of a surface, or NULL. */
+static DWORD *
+ReadBlitArea(
+    LPDIRECTDRAWSURFACE7 surface,
+    const RECT *area
+    )
+{
+    DWORD *copy = (DWORD *)malloc(BLIT_WIDTH * BLIT_HEIGHT * 4);
+    DDSURFACEDESC2 desc;
+    int y;
+
+    if (copy == NULL) {
+        return NULL;
+    }
+    ZeroMemory(&desc, sizeof(desc));
+    desc.dwSize = sizeof(desc);
+    if (FAILED(IDirectDrawSurface7_Lock(surface, (RECT *)area, &desc,
+                                        DDLOCK_WAIT | DDLOCK_READONLY | DDLOCK_SURFACEMEMORYPTR,
+                                        NULL))) {
+        free(copy);
+        return NULL;
+    }
+    for (y = 0; y < BLIT_HEIGHT; y++) {
+        CopyMemory(copy + y * BLIT_WIDTH, (BYTE *)desc.lpSurface + y * desc.lPitch, BLIT_WIDTH * 4);
+    }
+    IDirectDrawSurface7_Unlock(surface, (RECT *)area);
+    return copy;
+}
+
+/*
+ * Check what the last copy or keyed blit left on the screen: every pixel is
+ * the source's, except that with a key the key-coloured ones keep what was
+ * there before. Reports the number of wrong pixels.
+ */
+static void
+CheckBlit(
+    const char *name,
+    LPDIRECTDRAWSURFACE7 primary,
+    const RECT *dest,
+    LPDIRECTDRAWSURFACE7 source,
+    const DWORD *before
+    )
+{
+    RECT whole = { 0, 0, BLIT_WIDTH, BLIT_HEIGHT };
+    DWORD *screen = ReadBlitArea(primary, dest);
+    DWORD *src = ReadBlitArea(source, &whole);
+    int wrong = 0;
+    int i;
+
+    if (screen == NULL || src == NULL) {
+        Report("check %s: cannot read back\n", name);
+    } else {
+        for (i = 0; i < BLIT_WIDTH * BLIT_HEIGHT; i++) {
+            DWORD expected = (before != NULL && (src[i] & 0x00FFFFFF) == COLOR_KEY) ? before[i] : src[i];
+
+            if ((screen[i] & 0x00FFFFFF) != (expected & 0x00FFFFFF)) {
+                wrong++;
+            }
+        }
+        Report("check %s: %d of %d pixels wrong\n", name, wrong, BLIT_WIDTH * BLIT_HEIGHT);
+    }
+    free(screen);
+    free(src);
+}
+
 typedef struct _FRAMES_RESULT {
     const char *name;
     const char *path;
@@ -610,7 +683,12 @@ Frames(
     Report("workload frames      ms   fps requests  submits  path\n");
 
     for (workload = 0; workload < 5; workload++) {
+        DWORD *before = NULL;
+
         Sleep(500);
+        if (workload == 2) {
+            before = ReadBlitArea(primary, &dest);
+        }
         ZeroMemory(&r, sizeof(r));
         FlushControl(VIOGPU_HOLDOFF_KEEP, 1000 + workload, &r.before);
         r.frames = workload == 4 ? FRAMES_VIDEO : FRAMES_BLIT;
@@ -688,20 +766,31 @@ Frames(
         FlushControl(VIOGPU_HOLDOFF_KEEP, r.ms, &r.after);
         switch (workload) {
         case 2:
-            wsprintfA(path, "source in %s memory", SurfacePlace(keySource));
+            wsprintfA(path, "source in %s", SurfacePlace(keySource));
             break;
         case 3:
             lstrcpyA(path, "-");
             break;
         case 4:
-            wsprintfA(path, "%s, surface in %s memory",
+            wsprintfA(path, "%s, surface in %s",
                       fourCC ? "YUY2 surface" : "converted by the application", SurfacePlace(video));
             break;
         default:
-            wsprintfA(path, "source in %s memory", SurfacePlace(blitSource));
+            wsprintfA(path, "source in %s", SurfacePlace(blitSource));
             break;
         }
         r.path = path;
+
+        /*
+         * Wrong pixels mean the driver's blit (or the emulation) is broken.
+         * Checked before reporting: the console may overlap the blit area.
+         */
+        if (workload == 0) {
+            CheckBlit("copy", primary, &dest, blitSource, NULL);
+        } else if (workload == 2 && before != NULL) {
+            CheckBlit("key", primary, &dest, keySource, before);
+        }
+        free(before);
         ReportFrames(&r);
     }
 
@@ -709,7 +798,106 @@ Frames(
     IDirectDrawSurface7_Release(keySource);
     IDirectDrawSurface7_Release(blitSource);
     free(frames);
+
+    /* Repaint everything, so the console's report is readable in a screenshot. */
+    RedrawWindow(NULL, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
     Report("frames: done, hold-off %lu ms\n", r.after.HoldOffMs);
+    return 0;
+}
+
+/* ---- "ddtest source": the transfer-source offset (DESIGN.md 12.10 item 4) --- */
+
+static BOOL
+SetSource(
+    ULONG offset
+    )
+{
+    HDC dc = GetDC(NULL);
+    int result = ExtEscape(dc, VIOGPU_ESCAPE_SET_SOURCE, sizeof(offset), (LPCSTR)&offset, 0, NULL);
+
+    ReleaseDC(NULL, dc);
+    return result > 0;
+}
+
+/*
+ * Fill a screen-sized video-memory surface with colour bars, point the host
+ * at it, wait, and point it back at the primary. A host screenshot taken in
+ * the first wait shows the bars, one taken in the second the desktop. Needs
+ * a checked display driver, which is the only one with the escape.
+ */
+static int
+Source(
+    LPDIRECTDRAW7 dd,
+    LPDIRECTDRAWSURFACE7 primary
+    )
+{
+    static const DWORD bars[] = { 0x00FFFFFF, 0x00FFFF00, 0x0000FFFF, 0x0000FF00,
+                                  0x00FF00FF, 0x00FF0000, 0x000000FF, 0x00000000 };
+    LPDIRECTDRAWSURFACE7 back;
+    DDSURFACEDESC2 screen;
+    DDSURFACEDESC2 desc;
+    BYTE *primaryBits;
+    BYTE *backBits;
+    ULONG offset;
+    DWORD x;
+    DWORD y;
+
+    ZeroMemory(&screen, sizeof(screen));
+    screen.dwSize = sizeof(screen);
+    IDirectDrawSurface7_GetSurfaceDesc(primary, &screen);
+
+    back = CreateOffscreen(dd, screen.dwWidth, screen.dwHeight, 0, DDSCAPS_VIDEOMEMORY);
+    if (back == NULL) {
+        Report("source: no screen-sized surface in video memory\n");
+        return 1;
+    }
+
+    /* Both are in the one mapping of video memory, so the difference is the offset. */
+    ZeroMemory(&desc, sizeof(desc));
+    desc.dwSize = sizeof(desc);
+    if (FAILED(IDirectDrawSurface7_Lock(primary, NULL, &desc,
+                                        DDLOCK_WAIT | DDLOCK_READONLY | DDLOCK_SURFACEMEMORYPTR,
+                                        NULL))) {
+        Report("source: cannot lock the primary\n");
+        return 1;
+    }
+    primaryBits = (BYTE *)desc.lpSurface;
+    IDirectDrawSurface7_Unlock(primary, NULL);
+
+    ZeroMemory(&desc, sizeof(desc));
+    desc.dwSize = sizeof(desc);
+    if (FAILED(IDirectDrawSurface7_Lock(back, NULL, &desc,
+                                        DDLOCK_WAIT | DDLOCK_WRITEONLY | DDLOCK_SURFACEMEMORYPTR,
+                                        NULL))) {
+        Report("source: cannot lock the surface\n");
+        return 1;
+    }
+    backBits = (BYTE *)desc.lpSurface;
+    offset = (ULONG)(backBits - primaryBits);
+    Report("source: surface %lux%lu, pitch %ld (screen pitch %ld), offset 0x%lx\n",
+           desc.dwWidth, desc.dwHeight, desc.lPitch, screen.lPitch, offset);
+    for (y = 0; y < desc.dwHeight; y++) {
+        DWORD *row = (DWORD *)(backBits + y * desc.lPitch);
+
+        for (x = 0; x < desc.dwWidth; x++) {
+            row[x] = bars[x * 8 / desc.dwWidth] ^ ((y / 64) & 1 ? 0x00404040 : 0);
+        }
+    }
+    IDirectDrawSurface7_Unlock(back, NULL);
+
+    if (desc.lPitch != screen.lPitch) {
+        Report("source: the pitches differ, so the host would show it skewed; not trying\n");
+        IDirectDrawSurface7_Release(back);
+        return 1;
+    }
+
+    Report("source: set to 0x%lx: %s; take the first screenshot\n", offset,
+           SetSource(offset) ? "accepted" : "refused");
+    Sleep(PATHS_PAUSE_MS);
+    Report("source: set to 0: %s; take the second screenshot\n", SetSource(0) ? "accepted" : "refused");
+    Sleep(PATHS_PAUSE_MS);
+
+    IDirectDrawSurface7_Release(back);
     return 0;
 }
 
@@ -756,6 +944,7 @@ main(
 {
     BOOL bench = argc > 1 && lstrcmpiA(argv[1], "bench") == 0;
     BOOL framesMode = argc > 1 && lstrcmpiA(argv[1], "frames") == 0;
+    BOOL sourceMode = argc > 1 && lstrcmpiA(argv[1], "source") == 0;
     BOOL burst = argc > 1 && lstrcmpiA(argv[1], "burst") == 0;
     BOOL paths = argc > 1 && lstrcmpiA(argv[1], "paths") == 0;
     DWORD started;
@@ -794,9 +983,10 @@ main(
         return 1;
     }
 
-    if (bench || framesMode) {
+    if (bench || framesMode || sourceMode) {
         int result = bench ? Bench(primary, argc > 2 ? (ULONG)atoi(argv[2]) : 1)
-                           : Frames(dd, primary);
+                   : framesMode ? Frames(dd, primary)
+                   : Source(dd, primary);
 
         Sleep(60000);       /* keep the console up for a screenshot */
         IDirectDrawSurface7_Release(primary);

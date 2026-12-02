@@ -95,4 +95,33 @@ typedef struct _VIOGPU_FLUSH_STATS {
 /* The same for user mode, through ExtEscape, with the same two structures. */
 #define VIOGPU_ESCAPE_FLUSH_CONTROL         0x00011002
 
+/*
+ * Transfer source (DESIGN.md 12.4): the byte offset into video memory from
+ * which the host reads the screen, at the screen's stride. 0 is the primary.
+ * The miniport queues a full-screen flush. Input: ULONG offset.
+ */
+#define IOCTL_VIOGPU_SET_SOURCE         VIOGPU_CTL_CODE(6)
+
+/*
+ * The same for user mode, in checked builds of the display driver only, for
+ * testing: ExtEscape with a ULONG offset in, nothing out.
+ */
+#define VIOGPU_ESCAPE_SET_SOURCE            0x00011003
+
+/*
+ * Video memory layout (DESIGN.md 12.3). Offsets are from the start of the
+ * framebuffer mapping. HeapBytes and CompositeBytes are 0 if the miniport
+ * could only allocate the primary region. Output: VIOGPU_VIDEO_MEMORY.
+ */
+#define IOCTL_VIOGPU_GET_VIDEO_MEMORY   VIOGPU_CTL_CODE(7)
+
+typedef struct _VIOGPU_VIDEO_MEMORY {
+    ULONG TotalBytes;
+    ULONG PrimaryBytes;
+    ULONG HeapOffset;
+    ULONG HeapBytes;
+    ULONG CompositeOffset;
+    ULONG CompositeBytes;
+} VIOGPU_VIDEO_MEMORY;
+
 #endif /* VIOGPU_IOCTL_H */

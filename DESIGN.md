@@ -1,14 +1,14 @@
 # virtio-gpu XPDM driver for Windows XP: design
 
-2026-12-02 · Status: sections 1 to 11 implemented, with the gaps section 1.1 lists; section 12 is a plan
+2026-12-02 · Status: sections 1 to 11 implemented, with the gaps section 1.1 lists; section 12 implemented through step 2 of 12.9, the rest a plan
 
 ## 1. Summary
 
 A two-part XPDM driver (video miniport plus GDI display driver) that drives QEMU's `virtio-vga` device from a 32-bit Windows XP guest. The guest renders with GDI's own software routines into a RAM framebuffer; the driver tracks dirty rectangles and pushes them to the host, and uses the device's cursor queue for a hardware pointer.
 
-**In scope:** one scanout, 32bpp, arbitrary resolutions, hardware cursor, host-driven resize, a no-acceleration DirectDraw stub.
+**In scope:** one scanout, 32bpp, arbitrary resolutions, hardware cursor, host-driven resize, DirectDraw with an off-screen heap and guest-side blits (sections 9.5 and 12).
 
-**Planned:** DirectDraw acceleration for video and animation (section 12).
+**Planned:** the rest of DirectDraw acceleration for video and animation: FourCC surfaces, overlay, flipping (section 12).
 
 **Out of scope:** 3D (virgl), 8/16bpp modes, multi-monitor, XP x64, blob resources.
 
@@ -26,7 +26,8 @@ Tested in an XP SP3 guest under QEMU 11.1 (TCG), driven headless by keystrokes a
 | Reset and power (section 5.7) | Full-screen text and back works, as do the reset at shutdown, hibernate and resume, and the bugcheck screen. **Standby (S3) is refused by the driver**, because waking from it ends in a bugcheck |
 | Mode change at run time | Not exercised |
 | Host resize, `DrvEscape`, `viogpusvc.exe` (section 5.6) | Working: the guest follows an SDL window through standard and arbitrary sizes |
-| DirectDraw stub and video-memory sharing (sections 7, 9.5) | Working windowed, including `dxdiag`'s windowed tests. `dxdiag`'s full-screen test cannot run: it needs 16-bit colour, which is out of scope |
+| DirectDraw and video-memory sharing (sections 7, 9.5) | Working windowed, including `dxdiag`'s windowed tests (run before the heap existed). `dxdiag`'s full-screen test cannot run: it needs 16-bit colour, which is out of scope |
+| Off-screen heap, `DdBlt`, transfer source (12.3 to 12.5) | Working in `ddtest`, which checks the copy and colour-key results pixel by pixel. Not yet tried with real applications, a mode change, or a layered window over a blit |
 | `DrvResetPDEV` | Not needed; see section 9.1 |
 
 ## 2. Components
@@ -217,15 +218,17 @@ Defined with `CTL_CODE(FILE_DEVICE_VIDEO, 0x800 + n, METHOD_BUFFERED, FILE_ANY_A
 | 3 | `IOCTL_VIOGPU_MOVE_CURSOR` | position, visible flag | Sequence 5.5 |
 | 4 | `IOCTL_VIOGPU_GET_PREFERRED_MODE` | none | Sequence 5.6 step 3; returns the preferred size and a change counter |
 | 5 | `IOCTL_VIOGPU_FLUSH_CONTROL` | hold-off in ms (or keep), a note for the debug log | Sets the flush hold-off and returns the flush counters (section 8). Also reachable from user mode as `VIOGPU_ESCAPE_FLUSH_CONTROL` |
+| 6 | `IOCTL_VIOGPU_SET_SOURCE` | byte offset into video memory | Sets the transfer source and queues a full-screen flush (12.4). Refused unless the offset is a multiple of 4 and a whole screen fits after it. Reachable from user mode as `VIOGPU_ESCAPE_SET_SOURCE` in checked builds of the display driver only, for `ddtest source` |
+| 7 | `IOCTL_VIOGPU_GET_VIDEO_MEMORY` | none | Returns the video-memory layout (12.3): total size, primary region, heap and composite offsets and sizes; heap and composite are 0 if only the primary region could be allocated |
 
 ## 7. Framebuffer memory
 
-The miniport allocates the framebuffer once at start, as nonpaged memory sized for the largest mode (1920×1200×4 is about 9.2 MB). Nonpaged system-space memory is valid in every process and session context, so the display driver uses the kernel virtual address directly.
+The miniport allocates video memory once at start: the framebuffer, sized for the largest mode (1920×1200×4 is about 9.2 MB), followed by DirectDraw's heap and the overlay composite region (12.3), about 41.6 MB in all. The whole block is mapped in system space, which is valid in every process and session context, so the display driver uses the kernel virtual address directly.
 
-- It first asks for contiguous memory and falls back to nonpaged pool. Either way the entry list is built page by page, merging adjacent physical pages, so a contiguous block yields one entry. QEMU caps `nr_entries` at 16384. The entry array (2,250 entries at worst) lives in the contiguous ring-and-buffer block.
-- **Observed:** in the test guest `VideoPortAllocateContiguousMemory` fails for the 9.2 MB request even at boot, so the pool path is the one that runs. The pool allocation has come back as a single physical run every time so far.
-- Changing mode re-creates the host resource (5.2) but reuses the same memory.
-- DirectDraw needs the framebuffer mapped into the calling process. videoprt does not offer that for RAM, so the miniport imports from `ntoskrnl.exe`: it builds one MDL for the framebuffer at start (`IoAllocateMdl`, `MmBuildMdlForNonPagedPool`) and maps it per request with `MmMapLockedPagesSpecifyCache` for user mode, inside `__try` because that call raises an exception on failure. `HwStartIO` runs on the caller's thread, so the mapping lands in the current process; a request naming any other process is refused.
+- It asks for the whole block with `MmAllocatePagesForMdl` and maps it with `MmMapLockedPagesSpecifyCache` for kernel mode. If either fails it falls back to the framebuffer alone, contiguous or from nonpaged pool, and DirectDraw gets no heap. Either way the entry list is built page by page, merging adjacent physical pages. QEMU caps `nr_entries` at 16384; the entry array (10,644 entries at worst) lives in the contiguous ring-and-buffer block.
+- **Observed:** the full block allocates and maps at boot in the XP SP3 test guest with 1 GB, as 832 physical runs. (For the fallback: `VideoPortAllocateContiguousMemory` fails for the 9.2 MB framebuffer even at boot, and the pool allocation has come back as a single physical run every time.)
+- Changing mode re-creates the host resource (5.2) but reuses the same memory, and attaches all of it as backing.
+- DirectDraw needs video memory mapped into the calling process. videoprt does not offer that for RAM, so the miniport imports from `ntoskrnl.exe`: it keeps one MDL for the block (the one `MmAllocatePagesForMdl` returned, or one built with `IoAllocateMdl` and `MmBuildMdlForNonPagedPool` for the fallback) and maps it per request with `MmMapLockedPagesSpecifyCache` for user mode, inside `__try` because that call raises an exception on failure. `HwStartIO` runs on the caller's thread, so the mapping lands in the current process; a request naming any other process is refused.
 - These IOCTLs are buffered, so the input and output structures occupy the same memory. The handler copies the input fields before writing any output.
 
 **Confirmed:** win32k accepts a surface whose bits live in system space outside session space. Both `framebuf.dll` and `viogpud.dll` draw into this framebuffer.
@@ -335,13 +338,20 @@ Clear the unused part of the 64×64 buffer to transparent on every shape change.
 
 ### 9.5 DirectDraw
 
-The driver reports no hardware capabilities, no off-screen heaps and no FourCC formats, so DirectDraw emulates every operation. Section 12 is the plan for changing that. It provides three callbacks:
+The driver reports one linear off-screen heap and the blits it does itself; it has no FourCC formats, overlay or flipping yet, so DirectDraw emulates everything else. Without a heap (the miniport's fallback in section 7) it reports no capabilities at all, as before section 12 began. Callbacks:
 
 | Callback | Purpose |
 |---|---|
-| `DdMapMemory` | Maps the framebuffer into the application's process with `IOCTL_VIDEO_SHARE_VIDEO_MEMORY`, and unmaps it. The primary is at offset 0 of the mapping (`vmiData.fpPrimary` 0, `pvPrimary` the kernel address) |
-| `DdLock` | For a write lock on the primary, merges the locked rectangle (or the whole screen) into a per-PDEV lock rectangle. Returns not-handled so DirectDraw computes the pointer |
+| `DdMapMemory` | Maps all of video memory into the application's process with `IOCTL_VIDEO_SHARE_VIDEO_MEMORY`, and unmaps it. The primary is at offset 0 of the mapping (`vmiData.fpPrimary` 0, `pvPrimary` the kernel address); a heap surface's `fpVidMem` is its offset from the same start |
+| `DdLock` | For a write lock on the primary, merges the locked rectangle (or the whole screen) into a per-PDEV lock rectangle. Returns not-handled so DirectDraw computes the pointer. Off-screen locks record nothing |
 | `DdUnlock` | Sends the lock rectangle to the miniport as in section 8. Returns not-handled |
+| `DdCanCreateSurface` | Refuses video memory for any pixel format other than the primary's, so that `DdBlt` only ever sees 32bpp surfaces. The heap also excludes overlay, texture, Z-buffer, 3D-device and execute-buffer surfaces |
+| `DdBlt` | Colour fill; `SRCCOPY` 1:1 (overlap-safe within one surface) or stretched with nearest-neighbour sampling; source colour key, 1:1 or stretched. Checks every rectangle and surface against video memory before touching it. A blit to the primary ends with one flush |
+| `DdGetBltStatus` | Always done: blits finish before `DdBlt` returns |
+
+Capabilities reported with the heap: `DDCAPS_BLT`, `BLTCOLORFILL`, `BLTSTRETCH`, `COLORKEY`; `DDCAPS2_WIDESURFACES`; `DDCKEYCAPS_SRCBLT`; stretch and shrink in both directions; the `SRCCOPY` ROP only. Blits involving system memory are left to DirectDraw.
+
+**Observed** while bringing `DdBlt` up: `bltFX.dwROP` arrives as the ROP index alone, `0x00CC0000` for `SRCCOPY`'s `0x00CC0020`. `DdBlt` ignores `IsClipped` on the strength of the DDK's statement that on Windows 2000 and later it is always false and DirectDraw calls once per clip rectangle; no clipped blit has been tried.
 
 The lock tracking is what makes this correct: an application writing through the mapping bypasses the drawing hooks, so without it nothing would be flushed.
 
@@ -371,7 +381,7 @@ One spin lock covers both virtqueues, the request buffers and the flush and curs
 
 ## 12. DirectDraw acceleration (planned)
 
-Only the measurement tool (12.11) is implemented. The rest is the plan for going beyond the stub in 9.5, aimed at video playback and animation as well as office use.
+Steps 1 and 2 of 12.9 are implemented: the measurement tool (12.11), video memory, the heap, the transfer source and `DdBlt`. The rest is the plan for going beyond the stub in 9.5, aimed at video playback and animation as well as office use.
 
 ### 12.1 Constraint
 
@@ -399,9 +409,10 @@ One block of guest memory backs resource 1 and is mapped into DirectDraw applica
 | Heap | 24 MB (tunable) | Off-screen, FourCC and back-buffer surfaces, handed to DirectDraw as one linear `VIDEOMEMORY` heap |
 | Composite | 9.2 MB | What the host copies from while an overlay is shown (12.6) |
 
-- **Allocation.** About 42 MB of nonpaged memory is too much for pool, and the contiguous request already fails at 9.2 MB (section 7). The plan is `MmAllocatePagesForMdl` plus a system-space mapping, with the entry list built from the MDL's page array. **Verify** that both calls are usable from the miniport and that XP SP3 with 1 GB can supply the pages at boot.
-- **Backing entries.** 42 MB is at most 10,400 single-page entries, under QEMU's limit of 16,384. The entry array in the DMA block grows to match.
-- **Pitch.** Any surface that is ever shown (a back buffer, the composite) must have the resource's stride, `width × 4`, because the host steps through its source at that stride (12.8). **Verify** that a linear heap gives a screen-width 32bpp surface exactly that pitch; if not, the driver allocates such surfaces itself in `DdCreateSurface`.
+- **Allocation.** About 42 MB of nonpaged memory is too much for pool, and the contiguous request already fails at 9.2 MB (section 7), so it is `MmAllocatePagesForMdl` plus a system-space mapping. **Confirmed:** both calls work from the miniport, and XP SP3 with 1 GB supplies the pages at boot (section 7). The entry list is built with `MmGetPhysicalAddress` on the mapping, as before; only the MDL's byte count is read from the MDL itself.
+- **Backing entries.** 41.6 MB is at most 10,644 single-page entries, under QEMU's limit of 16,384. The entry array in the DMA block grows to match (42 pages).
+- **Pitch.** Any surface that is ever shown (a back buffer, the composite) must have the resource's stride, `width × 4`, because the host steps through its source at that stride (12.8). **Confirmed:** DirectDraw gives a 1920×1080 surface in the linear heap a pitch of 7,680, and narrower surfaces `width × 4` too (`ddtest frames` and `ddtest source`), so `DdCreateSurface` is not needed for RGB surfaces.
+- **Heap position.** The heap starts at 9,216,000 bytes (`0x8CA000`), right after the primary region; the first surface allocated in it lands there.
 - **Mode changes.** Surfaces are lost on a mode change as usual; the regions do not move.
 
 ### 12.4 Transfer source
@@ -409,6 +420,8 @@ One block of guest memory backs resource 1 and is mapped into DirectDraw applica
 The one new mechanism in the miniport: a source offset, set by a private IOCTL, added to the offset of every `TRANSFER_TO_HOST_2D` for resource 1. It is 0 normally, the composite region's offset while an overlay is shown, and a back buffer's offset while a flipped surface is visible. The rectangle and the destination in the host resource do not change; only where the pixels are read from does.
 
 Setting it queues a flush of the affected area (the whole screen for a flip). It is reset to 0 at mode set, at device reset and when DirectDraw is disabled.
+
+**Confirmed** on QEMU 11.1 with `ddtest source` (checked build): with the source set to a 1920×1080 heap surface filled with colour bars, a host screenshot showed the bars; set back to 0, it showed the desktop again.
 
 ### 12.5 Surfaces, locks and blits
 
@@ -437,7 +450,7 @@ The GDI framebuffer is never written, so nothing has to be restored when the ove
 
 ### 12.8 Host behaviour this relies on
 
-**Confirmed** by reading QEMU's `hw/display/virtio-gpu.c` on its master branch on 2026-12-02 (not the 11.1 tag that is installed, and not yet tried in a guest):
+**Confirmed** by reading QEMU's `hw/display/virtio-gpu.c` on its master branch on 2026-12-02 (not the 11.1 tag that is installed), and since tried on 11.1 with a nonzero offset and 41.6 MB of backing (12.4):
 
 - `TRANSFER_TO_HOST_2D` uses the guest's `offset` directly as a byte offset into the backing, and takes successive rows at the host image's stride. A full-width transfer is one copy of `stride × height` bytes from that offset.
 - The offset is not checked against the image size or the backing size; only the rectangle is checked against the resource's width and height. An offset beyond the first `width × height × 4` bytes is read like any other.
@@ -449,7 +462,7 @@ Not confirmed: what happens if a transfer runs past the end of the backing (the 
 ### 12.9 Order of work
 
 1. ~~Add playback and blit frame-rate workloads, so each step below has a before and after.~~ Done as `ddtest frames`; baseline in 12.11.
-2. Video memory block, heap, transfer source, lock tracking for off-screen surfaces, plain `DdBlt`.
+2. ~~Video memory block, heap, transfer source, lock tracking for off-screen surfaces, plain `DdBlt`.~~ Done; results in 12.11.
 3. FourCC surfaces and the converting blit.
 4. Overlay.
 5. Flip and the timing calls.
@@ -457,9 +470,9 @@ Not confirmed: what happens if a transfer runs past the end of the backing (the 
 ### 12.10 To verify
 
 1. Which capability bits VMR-7 and the older Video Renderer need before they choose off-screen FourCC surfaces or an overlay over drawing through GDI. Test with real players in the guest.
-2. The allocation, pitch and floating-point items marked in 12.3 and 12.5.
+2. The floating-point item marked in 12.5. (The allocation and pitch items in 12.3 are confirmed.)
 3. Whether scalar conversion is fast enough at DVD and 720p sizes. TCG makes guest CPU work look expensive and the host round trip cheap, the reverse of the hardware-virtualized guest this is meant for, so judge on such a guest if one is available.
-4. That the transfer-source trick works on QEMU 11.1 in practice: a test that sets a nonzero source and compares host screenshots.
+4. ~~That the transfer-source trick works on QEMU 11.1 in practice.~~ Confirmed (12.4).
 
 ### 12.11 Measurements
 
@@ -486,6 +499,22 @@ The application's frame rate is not what the host shows: with the hold-off, pres
 | video (converted by the application) | 200 | 8,672 / 8,281 | 23.1 / 24.1 | 217 / 215 | 217 / 215 |
 
 Every emulated blit to the primary produced one flush request, so the screen updates whether the emulation writes through a lock (9.5) or through GDI; which of the two it uses was not checked. Copy costs about three times key because it redraws its 320×240 source every frame. Video submits one batch per frame because each frame takes longer than a tick.
+
+The tool also reads back the primary after the copy and key workloads and counts pixels that differ from what the blit should have left (for key, the key-coloured pixels must keep what was there before). It does so before printing, because the console window can overlap the blit area.
+
+**After step 2** (heap and `DdBlt`; every surface now in video memory, pitch `width × 4`), free build, otherwise as above, two runs; copy and key checks found 0 wrong pixels in both:
+
+| Workload | ms | fps | Submits | Against the baseline |
+|---|---|---|---|---|
+| copy | 1,172 / 1,156 | 512 / 519 | 75 | 1.8× |
+| stretch | 3,375 / 3,266 | 178 / 184 | 209 / 207 | 1.5× |
+| key | 1,234 / 1,234 | 486 / 486 | 80 | 0.74× |
+| fill | 718 / 672 | 836 / 893 | 47 / 44 | 1.2× |
+| video (converted by the application into a video-memory surface) | 3,813 / 3,844 | 52.4 / 52.0 | 207 | 2.2× |
+
+- **Build matters.** WDK checked builds are compiled without optimisation, and the blit loops now run in the display driver: with the checked build, key ran at 359 fps and fill at 526. The baseline was measured with checked drivers, but its blits ran in DirectDraw's own emulation in user mode, so the driver build should matter little there; it was not re-measured with a free build.
+- **Key is slower than DirectDraw's emulation**, even with a dedicated 1:1 loop (it was 340 fps through the stretch loop). The emulation presumably uses MMX, and under TCG the cost per guest instruction dominates. Whether to keep claiming `DDCAPS_COLORKEY` is open: without it, DirectDraw would do keyed blits itself through locks, as in the baseline. Judge on a hardware-virtualized guest (12.10 item 3) before deciding.
+- **Video** gains most, from the converted frame going into video memory and the stretch running in the driver instead of the emulation.
 
 ## 13. References
 

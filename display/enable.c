@@ -378,7 +378,24 @@ DrvEscape(
     case QUERYESCSUPPORT:
         return cjIn >= sizeof(ULONG) && pvIn != NULL &&
                (*(ULONG *)pvIn == VIOGPU_ESCAPE_GET_PREFERRED_MODE ||
+#if DBG
+                *(ULONG *)pvIn == VIOGPU_ESCAPE_SET_SOURCE ||
+#endif
                 *(ULONG *)pvIn == VIOGPU_ESCAPE_FLUSH_CONTROL);
+
+#if DBG
+    /* Testing only: point the host at another region of video memory (12.4). */
+    case VIOGPU_ESCAPE_SET_SOURCE: {
+        ULONG offset;
+
+        if (cjIn < sizeof(offset) || pvIn == NULL) {
+            return 0;
+        }
+        memcpy(&offset, pvIn, sizeof(offset));
+        return EngDeviceIoControl(ppdev->hDriver, IOCTL_VIOGPU_SET_SOURCE, &offset, sizeof(offset),
+                                  NULL, 0, &cjReturned) == 0;
+    }
+#endif
 
     case VIOGPU_ESCAPE_FLUSH_CONTROL: {
         VIOGPU_FLUSH_CONTROL control;
@@ -438,6 +455,25 @@ DrvEnableSurface(
         return NULL;
     }
     ppdev->pjScreen = memoryInfo.FrameBufferBase;
+
+    /* Without the layout DirectDraw gets no heap, as before. */
+    {
+        VIOGPU_VIDEO_MEMORY layout;
+
+        if (EngDeviceIoControl(ppdev->hDriver, IOCTL_VIOGPU_GET_VIDEO_MEMORY, NULL, 0,
+                               &layout, sizeof(layout), &cjReturned) == 0 &&
+            layout.HeapOffset + layout.HeapBytes <= layout.TotalBytes) {
+            ppdev->ulVramBytes = layout.TotalBytes;
+            ppdev->ulHeapOffset = layout.HeapOffset;
+            ppdev->ulHeapBytes = layout.HeapBytes;
+        } else {
+            ppdev->ulVramBytes = memoryInfo.FrameBufferLength;
+            ppdev->ulHeapOffset = 0;
+            ppdev->ulHeapBytes = 0;
+        }
+        LOG(("video memory %u bytes, heap %u bytes at %x\n", ppdev->ulVramBytes,
+             ppdev->ulHeapBytes, ppdev->ulHeapOffset));
+    }
 
     /* Without the cursor buffer every pointer shape is declined. */
     ppdev->bHwCursor = FALSE;

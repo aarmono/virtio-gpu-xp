@@ -31,6 +31,11 @@ typedef struct _PDEV {
     LONG lDelta;                /* bytes per scan line */
     PBYTE pjScreen;             /* framebuffer, mapped by the miniport */
 
+    /* Video memory (DESIGN.md 12.3), offsets from pjScreen; no heap if ulHeapBytes is 0. */
+    ULONG ulVramBytes;
+    ULONG ulHeapOffset;
+    ULONG ulHeapBytes;
+
     PBYTE pjCursor;             /* miniport's 64x64 BGRA cursor buffer, or NULL */
     BOOL bHwCursor;             /* the current pointer shape is on the host */
 
