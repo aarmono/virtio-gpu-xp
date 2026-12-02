@@ -19,6 +19,12 @@
  * "ddtest bench [ms]" times three workloads (small text calls, an animation
  * blitted from memory, full-screen locks) with the miniport's flush hold-off
  * off and at ms (default 1), and reports how many flushes each one sent.
+ *
+ * "ddtest frames" measures DirectDraw frame rates (DESIGN.md 12.9 step 1):
+ * blits to the primary (copy, stretch, source colour key, colour fill) and
+ * video playback from YUY2 frames. It reports where DirectDraw put each
+ * surface and which path the video took, so runs before and after a driver
+ * change can be compared.
  */
 
 #define INITGUID
@@ -277,6 +283,471 @@ Bench(
     return 0;
 }
 
+/* ---- "ddtest frames": DirectDraw frame rates ----------------------------- */
+
+#define FRAMES_BLIT         600
+#define FRAMES_VIDEO        200
+#define BLIT_WIDTH          320
+#define BLIT_HEIGHT         240
+#define VIDEO_WIDTH         720     /* a DVD frame */
+#define VIDEO_HEIGHT        480
+#define VIDEO_SOURCE_FRAMES 8       /* decoded frames cycled through */
+#define COLOR_KEY           0x00FF00FF
+
+#ifndef MAKEFOURCC
+#define MAKEFOURCC(a, b, c, d) \
+    ((DWORD)(BYTE)(a) | ((DWORD)(BYTE)(b) << 8) | ((DWORD)(BYTE)(c) << 16) | ((DWORD)(BYTE)(d) << 24))
+#endif
+#define FOURCC_YUY2 MAKEFOURCC('Y', 'U', 'Y', '2')
+
+static BYTE g_clamp[1024];          /* g_clamp[384 + v] is v clamped to 0..255 */
+
+static LPDIRECTDRAWSURFACE7
+CreateOffscreen(
+    LPDIRECTDRAW7 dd,
+    DWORD width,
+    DWORD height,
+    DWORD fourCC,
+    DWORD memoryCaps
+    )
+{
+    LPDIRECTDRAWSURFACE7 surface = NULL;
+    DDSURFACEDESC2 desc;
+
+    ZeroMemory(&desc, sizeof(desc));
+    desc.dwSize = sizeof(desc);
+    desc.dwFlags = DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT;
+    desc.dwWidth = width;
+    desc.dwHeight = height;
+    desc.ddsCaps.dwCaps = DDSCAPS_OFFSCREENPLAIN | memoryCaps;
+    if (fourCC != 0) {
+        desc.dwFlags |= DDSD_PIXELFORMAT;
+        desc.ddpfPixelFormat.dwSize = sizeof(DDPIXELFORMAT);
+        desc.ddpfPixelFormat.dwFlags = DDPF_FOURCC;
+        desc.ddpfPixelFormat.dwFourCC = fourCC;
+    }
+    if (FAILED(IDirectDraw7_CreateSurface(dd, &desc, &surface, NULL))) {
+        return NULL;
+    }
+    return surface;
+}
+
+/* "video" or "system", from where DirectDraw actually put the surface. */
+static const char *
+SurfacePlace(
+    LPDIRECTDRAWSURFACE7 surface
+    )
+{
+    DDSURFACEDESC2 desc;
+
+    ZeroMemory(&desc, sizeof(desc));
+    desc.dwSize = sizeof(desc);
+    if (FAILED(IDirectDrawSurface7_GetSurfaceDesc(surface, &desc))) {
+        return "?";
+    }
+    return (desc.ddsCaps.dwCaps & DDSCAPS_VIDEOMEMORY) ? "video" : "system";
+}
+
+/* Lock a whole surface for writing; NULL on failure. */
+static BYTE *
+LockAll(
+    LPDIRECTDRAWSURFACE7 surface,
+    LONG *pitch
+    )
+{
+    DDSURFACEDESC2 desc;
+
+    ZeroMemory(&desc, sizeof(desc));
+    desc.dwSize = sizeof(desc);
+    if (FAILED(IDirectDrawSurface7_Lock(surface, NULL, &desc,
+                                        DDLOCK_WAIT | DDLOCK_WRITEONLY | DDLOCK_SURFACEMEMORYPTR,
+                                        NULL))) {
+        return NULL;
+    }
+    *pitch = desc.lPitch;
+    return (BYTE *)desc.lpSurface;
+}
+
+/* One frame of the blit animation: a flat background and a moving bar. */
+static BOOL
+DrawBlitFrame(
+    LPDIRECTDRAWSURFACE7 surface,
+    int frame
+    )
+{
+    DWORD background = (frame & 1) ? 0x00FFFFFF : 0x00000000;
+    int barLeft = frame % (BLIT_WIDTH - 20);
+    LONG pitch;
+    BYTE *bits = LockAll(surface, &pitch);
+    int x;
+    int y;
+
+    if (bits == NULL) {
+        return FALSE;
+    }
+    for (y = 0; y < BLIT_HEIGHT; y++) {
+        DWORD *row = (DWORD *)(bits + y * pitch);
+
+        for (x = 0; x < BLIT_WIDTH; x++) {
+            row[x] = (x >= barLeft && x < barLeft + 20) ? 0x00808080 : background;
+        }
+    }
+    IDirectDrawSurface7_Unlock(surface, NULL);
+    return TRUE;
+}
+
+/* A sprite sheet: 16-pixel columns alternately opaque colour and the key. */
+static BOOL
+DrawKeyedSource(
+    LPDIRECTDRAWSURFACE7 surface
+    )
+{
+    LONG pitch;
+    BYTE *bits = LockAll(surface, &pitch);
+    int x;
+    int y;
+
+    if (bits == NULL) {
+        return FALSE;
+    }
+    for (y = 0; y < BLIT_HEIGHT; y++) {
+        DWORD *row = (DWORD *)(bits + y * pitch);
+
+        for (x = 0; x < BLIT_WIDTH; x++) {
+            row[x] = ((x / 16) & 1) ? COLOR_KEY : (DWORD)(0x00002000 * (y & 7) + x);
+        }
+    }
+    IDirectDrawSurface7_Unlock(surface, NULL);
+    return TRUE;
+}
+
+/* Synthetic decoder output: moving diagonal luma bands over a chroma ramp. */
+static BYTE *
+MakeVideoFrames(
+    void
+    )
+{
+    const int frameBytes = VIDEO_WIDTH * VIDEO_HEIGHT * 2;
+    BYTE *frames = (BYTE *)malloc(frameBytes * VIDEO_SOURCE_FRAMES);
+    int f;
+    int x;
+    int y;
+
+    if (frames == NULL) {
+        return NULL;
+    }
+    for (f = 0; f < VIDEO_SOURCE_FRAMES; f++) {
+        for (y = 0; y < VIDEO_HEIGHT; y++) {
+            BYTE *row = frames + f * frameBytes + y * VIDEO_WIDTH * 2;
+
+            for (x = 0; x < VIDEO_WIDTH; x += 2) {
+                row[x * 2 + 0] = (BYTE)(16 + ((x + y + f * 24) & 0xFF) * 219 / 255);
+                row[x * 2 + 1] = (BYTE)(16 + (x * 224 / VIDEO_WIDTH));          /* U */
+                row[x * 2 + 2] = (BYTE)(16 + ((x + 1 + y + f * 24) & 0xFF) * 219 / 255);
+                row[x * 2 + 3] = (BYTE)(16 + (y * 224 / VIDEO_HEIGHT));         /* V */
+            }
+        }
+    }
+    return frames;
+}
+
+/* What an application does without FourCC surfaces: YUY2 to 32bpp RGB, BT.601. */
+static void
+ConvertYuy2(
+    const BYTE *source,
+    BYTE *dest,
+    LONG destPitch
+    )
+{
+    int x;
+    int y;
+
+    for (y = 0; y < VIDEO_HEIGHT; y++) {
+        const BYTE *in = source + y * VIDEO_WIDTH * 2;
+        DWORD *out = (DWORD *)(dest + y * destPitch);
+
+        for (x = 0; x < VIDEO_WIDTH; x += 2, in += 4) {
+            int d = in[1] - 128;
+            int e = in[3] - 128;
+            int rv = 409 * e + 128;
+            int gv = -100 * d - 208 * e + 128;
+            int bv = 516 * d + 128;
+            int c0 = 298 * (in[0] - 16);
+            int c1 = 298 * (in[2] - 16);
+
+            out[x] = ((DWORD)g_clamp[384 + ((c0 + rv) >> 8)] << 16) |
+                     ((DWORD)g_clamp[384 + ((c0 + gv) >> 8)] << 8) |
+                     g_clamp[384 + ((c0 + bv) >> 8)];
+            out[x + 1] = ((DWORD)g_clamp[384 + ((c1 + rv) >> 8)] << 16) |
+                         ((DWORD)g_clamp[384 + ((c1 + gv) >> 8)] << 8) |
+                         g_clamp[384 + ((c1 + bv) >> 8)];
+        }
+    }
+}
+
+/* Copy a YUY2 frame into a YUY2 surface, as a renderer with FourCC surfaces does. */
+static void
+CopyYuy2(
+    const BYTE *source,
+    BYTE *dest,
+    LONG destPitch
+    )
+{
+    int y;
+
+    for (y = 0; y < VIDEO_HEIGHT; y++) {
+        CopyMemory(dest + y * destPitch, source + y * VIDEO_WIDTH * 2, VIDEO_WIDTH * 2);
+    }
+}
+
+typedef struct _FRAMES_RESULT {
+    const char *name;
+    const char *path;
+    int frames;
+    DWORD ms;
+    VIOGPU_FLUSH_STATS before;
+    VIOGPU_FLUSH_STATS after;
+} FRAMES_RESULT;
+
+static void
+ReportFrames(
+    const FRAMES_RESULT *r
+    )
+{
+    DWORD fpsTenths = r->ms != 0 ? (DWORD)(r->frames * 10000.0 / r->ms) : 0;
+
+    Report("%-8s %6d %7lu %5lu.%lu %8lu %8lu  %s\n", r->name, r->frames, r->ms,
+           fpsTenths / 10, fpsTenths % 10,
+           r->after.Requests - r->before.Requests, r->after.Submits - r->before.Submits,
+           r->path);
+}
+
+/*
+ * Blit and video frame rates at the current flush hold-off. Each workload
+ * draws into a fixed area of the primary as fast as it can; the figures are
+ * what the application achieved, not what the host showed, which the flush
+ * counters bound.
+ */
+static int
+Frames(
+    LPDIRECTDRAW7 dd,
+    LPDIRECTDRAWSURFACE7 primary
+    )
+{
+    LPDIRECTDRAWSURFACE7 blitSource;
+    LPDIRECTDRAWSURFACE7 keySource;
+    LPDIRECTDRAWSURFACE7 video;
+    DDSURFACEDESC2 screen;
+    DDCOLORKEY key;
+    DDBLTFX fx;
+    FRAMES_RESULT r;
+    RECT blitRect = { 0, 0, BLIT_WIDTH, BLIT_HEIGHT };
+    RECT videoRect = { 0, 0, VIDEO_WIDTH, VIDEO_HEIGHT };
+    RECT dest;
+    RECT videoDest;
+    char path[80];
+    BYTE *frames;
+    BOOL fourCC;
+    LONG pitch;
+    BYTE *bits;
+    LONG scaledWidth;
+    LONG scaledHeight;
+    int workload;
+    int i;
+
+    for (i = 0; i < 1024; i++) {
+        g_clamp[i] = (BYTE)(i < 384 ? 0 : (i > 384 + 255 ? 255 : i - 384));
+    }
+
+    ZeroMemory(&screen, sizeof(screen));
+    screen.dwSize = sizeof(screen);
+    IDirectDrawSurface7_GetSurfaceDesc(primary, &screen);
+
+    /* Blits go to the same place as "bench"'s; video fills what is left, at most 1.5x. */
+    dest.left = 660;
+    dest.top = 60;
+    dest.right = dest.left + BLIT_WIDTH;
+    dest.bottom = dest.top + BLIT_HEIGHT;
+    scaledWidth = VIDEO_WIDTH * 3 / 2;
+    scaledHeight = VIDEO_HEIGHT * 3 / 2;
+    if (40 + scaledWidth > (LONG)screen.dwWidth || 320 + scaledHeight > (LONG)screen.dwHeight) {
+        scaledWidth = VIDEO_WIDTH;
+        scaledHeight = VIDEO_HEIGHT;
+    }
+    videoDest.left = 40;
+    videoDest.top = 320;
+    videoDest.right = videoDest.left + scaledWidth;
+    videoDest.bottom = videoDest.top + scaledHeight;
+    if (screen.dwWidth < 1300 || (LONG)screen.dwHeight < videoDest.bottom) {
+        Report("frames: the screen is %lux%lu; use at least 1300x800\n", screen.dwWidth, screen.dwHeight);
+        return 1;
+    }
+
+    blitSource = CreateOffscreen(dd, BLIT_WIDTH, BLIT_HEIGHT, 0, 0);
+    keySource = CreateOffscreen(dd, BLIT_WIDTH, BLIT_HEIGHT, 0, 0);
+    frames = MakeVideoFrames();
+    if (blitSource == NULL || keySource == NULL || frames == NULL || !DrawKeyedSource(keySource)) {
+        Report("frames: could not set up the source surfaces\n");
+        return 1;
+    }
+    key.dwColorSpaceLowValue = COLOR_KEY;
+    key.dwColorSpaceHighValue = COLOR_KEY;
+    IDirectDrawSurface7_SetColorKey(keySource, DDCKEY_SRCBLT, &key);
+
+    /* A FourCC surface only helps if the driver converts it; that needs video memory. */
+    video = CreateOffscreen(dd, VIDEO_WIDTH, VIDEO_HEIGHT, FOURCC_YUY2, DDSCAPS_VIDEOMEMORY);
+    fourCC = video != NULL;
+    if (!fourCC) {
+        video = CreateOffscreen(dd, VIDEO_WIDTH, VIDEO_HEIGHT, 0, 0);
+        if (video == NULL) {
+            Report("frames: could not create the video surface\n");
+            return 1;
+        }
+    }
+
+    Report("frames: screen %lux%lu, video %dx%d to %ldx%ld\n", screen.dwWidth, screen.dwHeight,
+           VIDEO_WIDTH, VIDEO_HEIGHT, scaledWidth, scaledHeight);
+    Report("workload frames      ms   fps requests  submits  path\n");
+
+    for (workload = 0; workload < 5; workload++) {
+        Sleep(500);
+        ZeroMemory(&r, sizeof(r));
+        FlushControl(VIOGPU_HOLDOFF_KEEP, 1000 + workload, &r.before);
+        r.frames = workload == 4 ? FRAMES_VIDEO : FRAMES_BLIT;
+        r.ms = GetTickCount();
+
+        for (i = 0; i < r.frames; i++) {
+            HRESULT hr = DD_OK;
+
+            switch (workload) {
+            case 0:     /* copy */
+                r.name = "copy";
+                if (!DrawBlitFrame(blitSource, i)) {
+                    hr = E_FAIL;
+                    break;
+                }
+                hr = IDirectDrawSurface7_Blt(primary, &dest, blitSource, &blitRect, DDBLT_WAIT, NULL);
+                break;
+
+            case 1:     /* stretch to twice the size */
+                r.name = "stretch";
+                if (!DrawBlitFrame(blitSource, i)) {
+                    hr = E_FAIL;
+                    break;
+                }
+                {
+                    RECT big = { dest.left, dest.top,
+                                 dest.left + 2 * BLIT_WIDTH, dest.top + 2 * BLIT_HEIGHT };
+
+                    hr = IDirectDrawSurface7_Blt(primary, &big, blitSource, &blitRect, DDBLT_WAIT, NULL);
+                }
+                break;
+
+            case 2:     /* source colour key */
+                r.name = "key";
+                hr = IDirectDrawSurface7_Blt(primary, &dest, keySource, &blitRect,
+                                             DDBLT_WAIT | DDBLT_KEYSRC, NULL);
+                break;
+
+            case 3:     /* colour fill */
+                r.name = "fill";
+                ZeroMemory(&fx, sizeof(fx));
+                fx.dwSize = sizeof(fx);
+                fx.dwFillColor = (i & 1) ? 0x00C08040 : 0x004080C0;
+                hr = IDirectDrawSurface7_Blt(primary, &dest, NULL, NULL,
+                                             DDBLT_WAIT | DDBLT_COLORFILL, &fx);
+                break;
+
+            default:    /* video: decoder output into the surface, then stretched to the screen */
+                r.name = "video";
+                bits = LockAll(video, &pitch);
+                if (bits == NULL) {
+                    hr = E_FAIL;
+                    break;
+                }
+                if (fourCC) {
+                    CopyYuy2(frames + (i % VIDEO_SOURCE_FRAMES) * VIDEO_WIDTH * VIDEO_HEIGHT * 2,
+                             bits, pitch);
+                } else {
+                    ConvertYuy2(frames + (i % VIDEO_SOURCE_FRAMES) * VIDEO_WIDTH * VIDEO_HEIGHT * 2,
+                                bits, pitch);
+                }
+                IDirectDrawSurface7_Unlock(video, NULL);
+                hr = IDirectDrawSurface7_Blt(primary, &videoDest, video, &videoRect, DDBLT_WAIT, NULL);
+                break;
+            }
+
+            if (FAILED(hr)) {
+                Report("frames: %s frame %d failed: 0x%08lx\n", r.name, i, hr);
+                r.frames = i;
+                break;
+            }
+        }
+
+        r.ms = GetTickCount() - r.ms;
+        FlushControl(VIOGPU_HOLDOFF_KEEP, r.ms, &r.after);
+        switch (workload) {
+        case 2:
+            wsprintfA(path, "source in %s memory", SurfacePlace(keySource));
+            break;
+        case 3:
+            lstrcpyA(path, "-");
+            break;
+        case 4:
+            wsprintfA(path, "%s, surface in %s memory",
+                      fourCC ? "YUY2 surface" : "converted by the application", SurfacePlace(video));
+            break;
+        default:
+            wsprintfA(path, "source in %s memory", SurfacePlace(blitSource));
+            break;
+        }
+        r.path = path;
+        ReportFrames(&r);
+    }
+
+    IDirectDrawSurface7_Release(video);
+    IDirectDrawSurface7_Release(keySource);
+    IDirectDrawSurface7_Release(blitSource);
+    free(frames);
+    Report("frames: done, hold-off %lu ms\n", r.after.HoldOffMs);
+    return 0;
+}
+
+/* The driver's DirectDraw capabilities, as an application sees them. */
+static void
+ReportCaps(
+    LPDIRECTDRAW7 dd
+    )
+{
+    DDCAPS halCaps;
+    DDCAPS helCaps;
+    DWORD codes[16];
+    DWORD numCodes = 16;
+    DWORD i;
+    HRESULT hr;
+
+    ZeroMemory(&halCaps, sizeof(halCaps));
+    halCaps.dwSize = sizeof(halCaps);
+    ZeroMemory(&helCaps, sizeof(helCaps));
+    helCaps.dwSize = sizeof(helCaps);
+    hr = IDirectDraw7_GetCaps(dd, &halCaps, &helCaps);
+    Report("GetCaps: 0x%08lx, driver caps 0x%08lx%s, caps2 0x%08lx, colour key 0x%08lx, "
+           "FX 0x%08lx\n", hr, halCaps.dwCaps,
+           (halCaps.dwCaps & DDCAPS_NOHARDWARE) ? " (NOHARDWARE)" : "", halCaps.dwCaps2,
+           halCaps.dwCKeyCaps, halCaps.dwFXCaps);
+    Report("GetCaps: video memory %lu total, %lu free; surface caps 0x%08lx; overlays %lu\n",
+           halCaps.dwVidMemTotal, halCaps.dwVidMemFree, halCaps.ddsCaps.dwCaps,
+           halCaps.dwMaxVisibleOverlays);
+
+    if (SUCCEEDED(IDirectDraw7_GetFourCCCodes(dd, &numCodes, codes))) {
+        Report("FourCC codes: %lu", numCodes);
+        for (i = 0; i < numCodes && i < 16; i++) {
+            Report(" %.4s", (const char *)&codes[i]);
+        }
+        Report("\n");
+    }
+}
+
 int __cdecl
 main(
     int argc,
@@ -284,6 +755,7 @@ main(
     )
 {
     BOOL bench = argc > 1 && lstrcmpiA(argv[1], "bench") == 0;
+    BOOL framesMode = argc > 1 && lstrcmpiA(argv[1], "frames") == 0;
     BOOL burst = argc > 1 && lstrcmpiA(argv[1], "burst") == 0;
     BOOL paths = argc > 1 && lstrcmpiA(argv[1], "paths") == 0;
     DWORD started;
@@ -291,8 +763,6 @@ main(
     LPDIRECTDRAW7 dd = NULL;
     LPDIRECTDRAWSURFACE7 primary = NULL;
     DDSURFACEDESC2 desc;
-    DDCAPS halCaps;
-    DDCAPS helCaps;
     RECT block = { 100, 100, 420, 300 };
     HRESULT hr;
     int x;
@@ -306,13 +776,7 @@ main(
         return 1;
     }
 
-    ZeroMemory(&halCaps, sizeof(halCaps));
-    halCaps.dwSize = sizeof(halCaps);
-    ZeroMemory(&helCaps, sizeof(helCaps));
-    helCaps.dwSize = sizeof(helCaps);
-    hr = IDirectDraw7_GetCaps(dd, &halCaps, &helCaps);
-    Report("GetCaps: 0x%08lx, driver caps 0x%08lx%s, video memory %lu\n", hr, halCaps.dwCaps,
-           (halCaps.dwCaps & DDCAPS_NOHARDWARE) ? " (NOHARDWARE)" : "", halCaps.dwVidMemTotal);
+    ReportCaps(dd);
 
     hr = IDirectDraw7_SetCooperativeLevel(dd, NULL, DDSCL_NORMAL);
     if (FAILED(hr)) {
@@ -330,8 +794,9 @@ main(
         return 1;
     }
 
-    if (bench) {
-        int result = Bench(primary, argc > 2 ? (ULONG)atoi(argv[2]) : 1);
+    if (bench || framesMode) {
+        int result = bench ? Bench(primary, argc > 2 ? (ULONG)atoi(argv[2]) : 1)
+                           : Frames(dd, primary);
 
         Sleep(60000);       /* keep the console up for a screenshot */
         IDirectDrawSurface7_Release(primary);

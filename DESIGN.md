@@ -371,7 +371,7 @@ One spin lock covers both virtqueues, the request buffers and the flush and curs
 
 ## 12. DirectDraw acceleration (planned)
 
-Nothing in this section is implemented. It is the plan for going beyond the stub in 9.5, aimed at video playback and animation as well as office use.
+Only the measurement tool (12.11) is implemented. The rest is the plan for going beyond the stub in 9.5, aimed at video playback and animation as well as office use.
 
 ### 12.1 Constraint
 
@@ -448,7 +448,7 @@ Not confirmed: what happens if a transfer runs past the end of the backing (the 
 
 ### 12.9 Order of work
 
-1. Add playback and blit frame-rate workloads to `ddtest bench`, so each step below has a before and after.
+1. ~~Add playback and blit frame-rate workloads, so each step below has a before and after.~~ Done as `ddtest frames`; baseline in 12.11.
 2. Video memory block, heap, transfer source, lock tracking for off-screen surfaces, plain `DdBlt`.
 3. FourCC surfaces and the converting blit.
 4. Overlay.
@@ -460,6 +460,32 @@ Not confirmed: what happens if a transfer runs past the end of the backing (the 
 2. The allocation, pitch and floating-point items marked in 12.3 and 12.5.
 3. Whether scalar conversion is fast enough at DVD and 720p sizes. TCG makes guest CPU work look expensive and the host round trip cheap, the reverse of the hardware-virtualized guest this is meant for, so judge on such a guest if one is available.
 4. That the transfer-source trick works on QEMU 11.1 in practice: a test that sets a nonzero source and compares host screenshots.
+
+### 12.11 Measurements
+
+`ddtest frames` draws into fixed areas of the primary as fast as it can, at the current flush hold-off, and reports frames per second, the miniport's flush counters and where DirectDraw put each surface:
+
+| Workload | Each frame |
+|---|---|
+| copy | Lock a 320×240 off-screen RGB surface, redraw it (flat colour and a moving bar), `Blt` it 1:1 to the primary |
+| stretch | The same, stretched to 640×480 |
+| key | `Blt` of a fixed 320×240 surface with a source colour key; half its columns are the key |
+| fill | Colour-fill `Blt` of 320×240 |
+| video | Copy one of eight synthetic 720×480 YUY2 frames into a YUY2 video-memory surface, or, if the driver offers none, convert it to RGB in the application (BT.601, scalar) into an RGB surface; then `Blt` it stretched to 1080×720 |
+
+The application's frame rate is not what the host shows: with the hold-off, presentation is capped at one batch per clock tick, and the submit count bounds what the host saw.
+
+**Baseline** (the stub of 9.5: no heaps, no FourCC, every surface in system memory and every blit emulated), QEMU 11.1 TCG, 1920×1080, hold-off 1 ms, balloon closed, two runs:
+
+| Workload | Frames | ms | fps | Requests | Submits |
+|---|---|---|---|---|---|
+| copy | 600 | 2,078 / 2,063 | 289 / 291 | 604 | 132 / 131 |
+| stretch | 600 | 5,078 / 4,719 | 118 / 127 | 609 | 316 / 303 |
+| key | 600 | 938 / 891 | 640 / 673 | 602 / 601 | 61 / 58 |
+| fill | 600 | 859 / 828 | 698 / 725 | 603 / 602 | 57 / 54 |
+| video (converted by the application) | 200 | 8,672 / 8,281 | 23.1 / 24.1 | 217 / 215 | 217 / 215 |
+
+Every emulated blit to the primary produced one flush request, so the screen updates whether the emulation writes through a lock (9.5) or through GDI; which of the two it uses was not checked. Copy costs about three times key because it redraws its 320×240 source every frame. Video submits one batch per frame because each frame takes longer than a tick.
 
 ## 13. References
 
