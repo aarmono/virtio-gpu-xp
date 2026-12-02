@@ -1,6 +1,6 @@
 # virtio-gpu XPDM driver for Windows XP: design
 
-2026-12-02 · Status: sections 1 to 11 implemented, with the gaps section 1.1 lists; section 12 implemented through step 2 of 12.9, the rest a plan
+2026-12-02 · Status: sections 1 to 11 implemented, with the gaps section 1.1 lists; section 12 implemented through step 3 of 12.9, the rest a plan
 
 ## 1. Summary
 
@@ -28,6 +28,7 @@ Tested in an XP SP3 guest under QEMU 11.1 (TCG), driven headless by keystrokes a
 | Host resize, `DrvEscape`, `viogpusvc.exe` (section 5.6) | Working: the guest follows an SDL window through standard and arbitrary sizes |
 | DirectDraw and video-memory sharing (sections 7, 9.5) | Working windowed, including `dxdiag`'s windowed tests (run before the heap existed). `dxdiag`'s full-screen test cannot run: it needs 16-bit colour, which is out of scope |
 | Off-screen heap, `DdBlt`, transfer source (12.3 to 12.5) | Working in `ddtest`, which checks the copy and colour-key results pixel by pixel. Not yet tried with real applications, a mode change, or a layered window over a blit |
+| YUY2, UYVY and YV12 surfaces, converting blit (12.5) | Working in `ddtest yuv`, which checks 1:1, shrunk and stretched conversions pixel by pixel. Not yet tried with a real video player. YV12 to YV12 blits are refused by DirectDraw itself |
 | `DrvResetPDEV` | Not needed; see section 9.1 |
 
 ## 2. Components
@@ -338,18 +339,19 @@ Clear the unused part of the 64×64 buffer to transparent on every shape change.
 
 ### 9.5 DirectDraw
 
-The driver reports one linear off-screen heap and the blits it does itself; it has no FourCC formats, overlay or flipping yet, so DirectDraw emulates everything else. Without a heap (the miniport's fallback in section 7) it reports no capabilities at all, as before section 12 began. Callbacks:
+The driver reports one linear off-screen heap, three FourCC formats for off-screen surfaces in it (YUY2, UYVY, YV12) and the blits it does itself; it has no overlay or flipping yet, so DirectDraw emulates everything else. Without a heap (the miniport's fallback in section 7) it reports no capabilities at all, as before section 12 began. Callbacks:
 
 | Callback | Purpose |
 |---|---|
 | `DdMapMemory` | Maps all of video memory into the application's process with `IOCTL_VIDEO_SHARE_VIDEO_MEMORY`, and unmaps it. The primary is at offset 0 of the mapping (`vmiData.fpPrimary` 0, `pvPrimary` the kernel address); a heap surface's `fpVidMem` is its offset from the same start |
-| `DdLock` | For a write lock on the primary, merges the locked rectangle (or the whole screen) into a per-PDEV lock rectangle. Returns not-handled so DirectDraw computes the pointer. Off-screen locks record nothing |
+| `DdLock` | For a write lock on the primary, merges the locked rectangle (or the whole screen) into a per-PDEV lock rectangle. Otherwise returns not-handled so DirectDraw computes the pointer, except for a partial lock of a YUV surface: a FourCC format has no bit count for DirectDraw to step across the rectangle's left edge with, so the driver adds 2 bytes a pixel (packed) or 1 (YV12's Y plane) itself. Off-screen locks record nothing |
 | `DdUnlock` | Sends the lock rectangle to the miniport as in section 8. Returns not-handled |
-| `DdCanCreateSurface` | Refuses video memory for any pixel format other than the primary's, so that `DdBlt` only ever sees 32bpp surfaces. The heap also excludes overlay, texture, Z-buffer, 3D-device and execute-buffer surfaces |
-| `DdBlt` | Colour fill; `SRCCOPY` 1:1 (overlap-safe within one surface) or stretched with nearest-neighbour sampling; source colour key, 1:1 or stretched. Checks every rectangle and surface against video memory before touching it. A blit to the primary ends with one flush |
+| `DdCanCreateSurface` | Allows video memory for the primary's format, and for plain off-screen YUY2, UYVY and YV12 surfaces (YV12 with an even height); refuses it for anything else, so `DdBlt` only ever sees formats it reads. The heap also excludes overlay, texture, Z-buffer, 3D-device and execute-buffer surfaces |
+| `DdCreateSurface` | For the YUV formats only, sets the pitch and the size in bytes (`DDHAL_PLEASEALLOC_BLOCKSIZE`) and leaves the heap to place the block, since DirectDraw cannot size a FourCC surface. Packed: pitch is the width rounded up to a pixel pair, times 2. YV12: pitch is the width rounded up to 8; the V plane and then the U plane follow the Y plane, each half the height at half the pitch, which is where applications look for them. Everything else is left to DirectDraw |
+| `DdBlt` | Colour fill; `SRCCOPY` 1:1 (overlap-safe within one surface) or stretched with nearest-neighbour sampling; source colour key, 1:1 or stretched. YUV to the primary's format, 1:1 or stretched (12.5). 1:1 copies between two surfaces of one YUV format, starting on a pixel pair (and an even row for YV12; DirectDraw has not been seen to pass a YV12 to YV12 blit on, 12.11). Keys, fills and stretches involving YUV are refused. Checks every rectangle and surface against video memory before touching it. A blit to the primary ends with one flush |
 | `DdGetBltStatus` | Always done: blits finish before `DdBlt` returns |
 
-Capabilities reported with the heap: `DDCAPS_BLT`, `BLTCOLORFILL`, `BLTSTRETCH`, `COLORKEY`; `DDCAPS2_WIDESURFACES`; `DDCKEYCAPS_SRCBLT`; stretch and shrink in both directions; the `SRCCOPY` ROP only. Blits involving system memory are left to DirectDraw.
+Capabilities reported with the heap: `DDCAPS_BLT`, `BLTCOLORFILL`, `BLTSTRETCH`, `COLORKEY`, `BLTFOURCC`; `DDCAPS2_WIDESURFACES`; `DDCKEYCAPS_SRCBLT`; stretch and shrink in both directions; the `SRCCOPY` ROP only; FourCC codes YUY2, UYVY, YV12. Blits involving system memory are left to DirectDraw.
 
 **Observed** while bringing `DdBlt` up: `bltFX.dwROP` arrives as the ROP index alone, `0x00CC0000` for `SRCCOPY`'s `0x00CC0020`. `DdBlt` ignores `IsClipped` on the strength of the DDK's statement that on Windows 2000 and later it is always false and DirectDraw calls once per clip rectangle; no clipped blit has been tried.
 
@@ -381,7 +383,7 @@ One spin lock covers both virtqueues, the request buffers and the flush and curs
 
 ## 12. DirectDraw acceleration (planned)
 
-Steps 1 and 2 of 12.9 are implemented: the measurement tool (12.11), video memory, the heap, the transfer source and `DdBlt`. The rest is the plan for going beyond the stub in 9.5, aimed at video playback and animation as well as office use.
+Steps 1 to 3 of 12.9 are implemented: the measurement tool (12.11), video memory, the heap, the transfer source, `DdBlt`, and YUY2, UYVY and YV12 surfaces with the converting blit. Step 4, SIMD versions of the blit routines, is planned in 12.12. The rest is the plan for going beyond the stub in 9.5, aimed at video playback and animation as well as office use.
 
 ### 12.1 Constraint
 
@@ -428,7 +430,9 @@ Setting it queues a flush of the affected area (the whole screen for a flip). It
 - **Callbacks added:** `DdCanCreateSurface`, `DdCreateSurface` (to set the pitch and size of FourCC surfaces and let the heap place them), `DdBlt`, `DdFlip`, `DdSetColorKey`, `DdUpdateOverlay`, `DdSetOverlayPosition`, `DdWaitForVerticalBlank`, `DdGetScanLine`, `DdGetBltStatus`, `DdGetFlipStatus`, and `DdGetDriverInfo` for the NT callbacks (`DdFlipToGDISurface`, `DdFreeDriverMemory`).
 - **Locks.** A lock on an off-screen surface flushes nothing. A lock on whatever is visible (the primary, or a flipped-to back buffer) is tracked and flushed at unlock as in 9.5. An unlock of a visible overlay surface redraws the overlay (12.6).
 - **`DdBlt`.** Handles colour fill, same-format copy, stretch, source colour key, and FourCC to RGB with stretch. Only the capability bits for cases that are implemented are set, since a claimed capability cannot be handed back to the emulation layer. A blit whose destination is visible ends with one flush of the destination rectangle.
-- **FourCC conversion.** BT.601 integer arithmetic, nearest-neighbour or bilinear scaling, written directly into the destination. A scalar version first. An MMX or SSE2 version needs `EngSaveFloatingPointState` around it (**Verify** that this covers MMX and SSE registers on XP SP3, and what it costs per call).
+- **FourCC conversion.** BT.601 integer arithmetic, nearest-neighbour or bilinear scaling, written directly into the destination. A scalar version first; SIMD versions are step 4 of 12.9 (12.12).
+  - **Implemented:** the scalar version with nearest-neighbour scaling only. Studio range, 8 fraction bits: `R = (298(Y−16) + 409(V−128) + 128) >> 8`, `G` and `B` likewise with −100, −208 and 516, each clamped through a table. The terms are multiplied rather than looked up: under TCG each guest memory access costs far more than a multiply. Source positions are stepped in 16.16 fixed point from the surface's edge, so a destination pixel takes the chroma of its source pixel's pair, and YV12 takes chroma from row `y / 2`.
+  - **One conversion per source pixel used.** A source pixel converts to the same colour wherever it lands, so: a destination row that samples the same source row as the row above is copied from it; when stretching horizontally, the source span is converted 1:1 into a buffer (allocated per blit) and the destination row sampled from that; a 1:1 row converts a pixel pair per step with one chroma calculation. Only shrinking converts at the destination's sampled positions, which is already fewer conversions. Each loop is inlined once for the packed layouts and once for YV12. The RGB stretch copies repeated rows the same way, except with a colour key, where the rows differ.
 
 ### 12.6 Overlay
 
@@ -463,16 +467,18 @@ Not confirmed: what happens if a transfer runs past the end of the backing (the 
 
 1. ~~Add playback and blit frame-rate workloads, so each step below has a before and after.~~ Done as `ddtest frames`; baseline in 12.11.
 2. ~~Video memory block, heap, transfer source, lock tracking for off-screen surfaces, plain `DdBlt`.~~ Done; results in 12.11.
-3. FourCC surfaces and the converting blit.
-4. Overlay.
-5. Flip and the timing calls.
+3. ~~FourCC surfaces and the converting blit.~~ Done: YUY2, UYVY and YV12, with the conversion reworked twice for speed and the display driver's free build moved to `/Oxt`; results in 12.11.
+4. SIMD (MMX or SSE2) versions of the routines that gain from them, starting by confirming why the keyed blit lost to DirectDraw's emulation in step 2 (12.12). Before the overlay, so that its compositing loop is written against the fast key and conversion routines.
+5. Overlay.
+6. Flip and the timing calls.
 
 ### 12.10 To verify
 
 1. Which capability bits VMR-7 and the older Video Renderer need before they choose off-screen FourCC surfaces or an overlay over drawing through GDI. Test with real players in the guest.
-2. The floating-point item marked in 12.5. (The allocation and pitch items in 12.3 are confirmed.)
+2. The floating-point and processor-feature items in 12.12. (The allocation and pitch items in 12.3 are confirmed.)
 3. Whether scalar conversion is fast enough at DVD and 720p sizes. TCG makes guest CPU work look expensive and the host round trip cheap, the reverse of the hardware-virtualized guest this is meant for, so judge on such a guest if one is available.
 4. ~~That the transfer-source trick works on QEMU 11.1 in practice.~~ Confirmed (12.4).
+5. Whether video through a YUY2 or YV12 surface converted by the driver beats the application converting to RGB itself on a hardware-virtualized guest. Under TCG it is about 20% behind (12.11). If it is behind there too, the FourCC formats still matter for players that only use FourCC surfaces, and for the overlay (12.6), which needs them.
 
 ### 12.11 Measurements
 
@@ -513,8 +519,65 @@ The tool also reads back the primary after the copy and key workloads and counts
 | video (converted by the application into a video-memory surface) | 3,813 / 3,844 | 52.4 / 52.0 | 207 | 2.2× |
 
 - **Build matters.** WDK checked builds are compiled without optimisation, and the blit loops now run in the display driver: with the checked build, key ran at 359 fps and fill at 526. The baseline was measured with checked drivers, but its blits ran in DirectDraw's own emulation in user mode, so the driver build should matter little there; it was not re-measured with a free build.
-- **Key is slower than DirectDraw's emulation**, even with a dedicated 1:1 loop (it was 340 fps through the stretch loop). The emulation presumably uses MMX, and under TCG the cost per guest instruction dominates. Whether to keep claiming `DDCAPS_COLORKEY` is open: without it, DirectDraw would do keyed blits itself through locks, as in the baseline. Judge on a hardware-virtualized guest (12.10 item 3) before deciding.
+- **Key is slower than DirectDraw's emulation**, even with a dedicated 1:1 loop (it was 340 fps through the stretch loop). The emulation presumably uses MMX, and under TCG the cost per guest instruction dominates. Whether to keep claiming `DDCAPS_COLORKEY` is open: without it, DirectDraw would do keyed blits itself through locks, as in the baseline. Decide after the SIMD step (12.12), on a hardware-virtualized guest if one is available (12.10 item 3). With the compiler settings below, key ran at 582 to 686 fps over three boots, level with the emulation.
+
+**Compiler settings.** The WDK 7.1 compiler (`cl` 15.00.30729.207) builds `fre` with `/Oxs /Oy-`, which optimises for size and keeps the frame pointer, and `chk` with `/Od /Oi`, not optimised. Since step 3 the display driver's free build uses `/Oxt` (favour speed), set with `MSC_OPTIMIZATION` in `display\sources`, and omits the frame pointer in `ddraw.c` with `#pragma optimize("y", on)`. A pragma is needed because the WDK's `i386mk.inc` appends `/Oy-` after `MSC_OPTIMIZATION`. The compiler's assembly listing confirms that `DdBlt`, into which all the blit loops are inlined, then uses EBP as an ordinary register. Measured with step 3's code before the conversion change below, free builds, one run each, hold-off 1 ms:
+
+| Workload | `/Oxs /Oy-` fps | `/Oxt`, no frame pointer, fps | Gain |
+|---|---|---|---|
+| copy | 441 | 526 | 1.19× |
+| stretch | 175 | 263 | 1.51× |
+| key | 505 | 686 | 1.36× |
+| fill | 753 | 938 | 1.25× |
+| video (YUY2 surface, converted by the driver) | 27.7 | 30.7 | 1.11× |
+| `ddtest yuv`, YUY2 / UYVY / YV12 to 1080×720 | 28.0 / 27.1 / 28.9 | 31.6 / 30.6 / 32.4 | 1.12× |
+
+Runs on separate boots differ by up to about 15%: the same `/Oxt` build's key ran at 686, 673 and 582 fps on three boots (the third with the conversion change below, which does not touch the key loop), and the `/Oxs` copy and fill rows are below step 2's. So the stretch gain is clear, the key gain likely, and the rest within the noise. The other settings were left alone: link-time code generation would add little because the hot loops are in one file, and `/arch:SSE2` only changes floating-point code with this compiler, which kernel code must not use without saving the floating-point state.
+
+**After step 3** (YUY2, UYVY and YV12 surfaces and the converting blit; 12.5, 9.5). Correctness first: `ddtest yuv` creates a 720×480 surface of each format in video memory, fills it with a pattern that covers the whole 0..255 range of each component (so the conversion has to clamp), and checks every pixel of three blits to the primary against the same integer conversion done in the application: 1:1 from the odd corner (1,1), the whole frame shrunk to 500×333, and a 320×240 part stretched to 560×420. It also checks that a partial lock lands at the right offset and copies each surface to a second one of its format before showing it. In checked and free builds, every pixel matched for all three formats, partial locks were right, and the YUY2 and UYVY copies were right. The YV12 to YV12 copy failed with `DDERR_UNSUPPORTED` without reaching the driver (its refusal path logs, and nothing was logged), so DirectDraw apparently does not pass blits between planar surfaces to the driver.
+
+Speed, free build with `/Oxt`, hold-off 1 ms, in the order the conversion was reworked (one run each):
+
+| Conversion | `ddtest yuv` to 1080×720, YUY2 / UYVY / YV12 fps | `frames` video fps |
+|---|---|---|
+| Per destination pixel, tables | 31.6 / 30.6 / 32.4 | 30.7 |
+| One conversion per source pixel used (12.5) | 45.3 / 42.6 / 48.1 | 44.7 |
+| The same, multiplies instead of tables, 1:1 rows by pairs | 62.1 / 58.1 / 53.7 | 57.1 |
+| For comparison: the application converts to RGB, the driver stretches (`ddtest frames app`, same build and boot) | | 70.3 |
+
+Rest of `frames` on the last build, two passes (`frames` and `frames app`): copy 541 / 548, stretch 291 / 291, key 582 / 591, fill 915 / 913 fps, all copy and key checks 0 wrong. Stretch is up from 263 because the RGB stretch now copies repeated rows too.
+
+- **Under TCG, the YUY2 path is still about 20% behind the application converting itself.** The per-pair conversion loops compile to much the same code in the driver and in `ddtest` (both spill four or five values to the stack). The difference is in the data flow: with a YUY2 surface the frame is first copied into the surface (691 KB), then converted into the span buffer and sampled from it; the application instead converts straight into an RGB surface, which the driver's stretch samples. A real decoder writes its output into whichever surface it is given, so that copy is part of the comparison, not an artefact of the tool. Which path wins on a hardware-virtualized guest, where memory accesses are cheap and the application's conversion competes with the driver's, is 12.10 item 5.
+- **Each rework was a large step under TCG** because it removed guest memory accesses, which TCG makes expensive (every access goes through its software TLB). The same changes should matter less on hardware.
 - **Video** gains most, from the converted frame going into video memory and the stretch running in the driver instead of the emulation.
+
+### 12.12 SIMD routines (planned, step 4 of 12.9)
+
+Everything `DdBlt` does runs on the guest CPU (12.1), and so far it is plain C, one pixel at a time. Step 2 found one case where that loses: the 1:1 keyed blit ran at 486 fps, against 640 to 673 for DirectDraw's own emulation in user mode (12.11). The explanation offered there, that the emulation uses MMX, is a guess. Compiler settings closed most of that gap: built with `/Oxt` and without frame pointers, the same C loop ran at 582 to 686 fps over three boots (12.11), level with the emulation, so its edge was at least partly code generation.
+
+**First, confirm the cause.** Disassemble the emulation's keyed-blit loop in the guest's `ddraw.dll` and see whether it uses MMX, or compare it against an MMX version of `vCopyKey` in the driver. If MMX is not the reason, look elsewhere first (the cost of the kernel transition per `Blt`, or the flush) before writing any SIMD code. Now that the C loop is level, the question is whether SIMD gains enough over `/Oxt` code to justify the floating-point save around every call.
+
+**Candidates.** SIMD is worth it only where one instruction can work on several pixels without a gather:
+
+| Routine | Now | SIMD version | Expected gain |
+|---|---|---|---|
+| `vCopyKey` (1:1 source key) | Compare and store per pixel | 4 pixels a step with SSE2 (2 with MMX): mask off the X byte, compare with the key (`pcmpeqd`), blend source and destination with and, and-not, or | High: the one blit slower than the emulation |
+| `vConvertYuv`, 1:1 | A pixel pair per step, multiplies, a clamp table | 8 pixels a step with SSE2: widen Y, U and V to 16 bits, multiply-add the BT.601 coefficients (`pmaddwd`) to 32 bits, shift, pack with saturation (`packuswb`), which also does the clamp | High: this is the video path |
+| `vConvertYuv`, stretched | Converts the source span 1:1 into a buffer, samples it, and copies repeated rows (12.5) | The 1:1 span conversion becomes the SIMD loop above; the sampling stays scalar | Medium to high |
+| `vStretch` with or without key | Nearest-neighbour gather | None: sampling is a gather, and SSE2 has no gather instruction | Not planned |
+| `vFill`, `vCopy` | Plain stores; `memcpy` from `libcntpr` | 16-byte stores | Low: check first whether `memcpy` is already `rep movsd`, and measure before changing |
+| Overlay composite (12.6) | Not written yet | The same compare and blend as `vCopyKey`, with converted video in place of the source | High: written with SIMD from the start, which is why this step comes before the overlay |
+
+**Rules for the SIMD code:**
+
+- **Processor features.** Use a SIMD path only if the processor has it and the system has enabled it. `CPUID` (MMX is EDX bit 23, SSE2 EDX bit 26) shows the first but not the second: SSE also needs the system to have set CR4.OSFXSR. A display driver can import only from `win32k.sys`, so `ExIsProcessorFeaturePresent` is not available. The kernel's own feature flags are in the shared user data page, readable from kernel mode at `0xFFDF0000` on x86 (`ProcessorFeatures[PF_XMMI64_INSTRUCTIONS_AVAILABLE]`) and reflect what the system enabled. **Verify** that reading it from a display driver is safe and correct on XP SP3. Check once, at `DrvEnableDriver`.
+- **Register state.** Kernel code must not touch the x87, MMX or XMM registers without saving them. Wrap each SIMD call in `EngSaveFloatingPointState` and `EngRestoreFloatingPointState`. Ask for the buffer size once (call it with a NULL buffer) and keep the buffer in the PDEV. **Verify** two things: that on XP SP3 the save covers the XMM registers as well as x87 and MMX (it is built on `KeSaveFloatingPointState`, which is expected to use `FXSAVE` on processors that have it), and what one save and restore costs. Below a pixel count set from that measurement, use the scalar routine.
+- **Alignment.** Video-memory surfaces are aligned to 4 bytes only (`dwOffscreenAlign`). Use unaligned loads (`movdqu`), and run the scalar loop over the first pixels of a row until the destination is 16-byte aligned, so that stores are aligned.
+- **Same results.** The SIMD conversion uses the integers the scalar code uses (12.5), so its output is identical and `ddtest yuv` and `ddtest frames` can still demand exact pixels. If a faster approximation (16-bit `pmulhw` products, for example) turns out to be worth it, give the checks a tolerance instead of dropping them.
+- **Scalar stays.** It is the path for processors without SSE2, for small rectangles, and the reference the SIMD versions are checked against.
+- **Compiler.** WDK 7.1 ships `mmintrin.h`, `xmmintrin.h` and `emmintrin.h`, so use intrinsics, not inline assembly (except for `CPUID` if needed). Checked builds are not optimised, which hurts intrinsic code most, so judge speed on free builds only, as in 12.11.
+
+**Measuring.** Before and after on `ddtest frames` (key, video) and `ddtest yuv`. Under QEMU TCG, SIMD instructions are emulated, partly through helper functions, so they may gain less than on hardware, or even lose. Judge on a hardware-virtualized guest if one is available (12.10 item 3), and keep a SIMD path only where it wins there. The `DDCAPS_COLORKEY` decision from 12.11 is made after this step.
 
 ## 13. References
 

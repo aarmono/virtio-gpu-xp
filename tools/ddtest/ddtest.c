@@ -24,7 +24,12 @@
  * blits to the primary (copy, stretch, source colour key, colour fill) and
  * video playback from YUY2 frames. It reports where DirectDraw put each
  * surface and which path the video took, so runs before and after a driver
- * change can be compared.
+ * change can be compared. "ddtest frames app" converts the video in the
+ * application even when the driver offers YUY2 surfaces.
+ *
+ * "ddtest yuv" checks the driver's YUY2, UYVY and YV12 surfaces pixel by
+ * pixel: 1:1, shrunk and stretched blits to the primary, a partial lock and
+ * a YUV to YUV copy. It then times whole-frame conversions.
  *
  * "ddtest source" shows a screen-sized video-memory surface by moving the
  * miniport's transfer source to it, then moves it back (DESIGN.md 12.4).
@@ -34,6 +39,7 @@
 #include <windows.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <ddraw.h>
 #include <winioctl.h>
 #include "viogpu_ioctl.h"
@@ -302,8 +308,22 @@ Bench(
     ((DWORD)(BYTE)(a) | ((DWORD)(BYTE)(b) << 8) | ((DWORD)(BYTE)(c) << 16) | ((DWORD)(BYTE)(d) << 24))
 #endif
 #define FOURCC_YUY2 MAKEFOURCC('Y', 'U', 'Y', '2')
+#define FOURCC_UYVY MAKEFOURCC('U', 'Y', 'V', 'Y')
+#define FOURCC_YV12 MAKEFOURCC('Y', 'V', '1', '2')
 
 static BYTE g_clamp[1024];          /* g_clamp[384 + v] is v clamped to 0..255 */
+
+static void
+InitClamp(
+    void
+    )
+{
+    int i;
+
+    for (i = 0; i < 1024; i++) {
+        g_clamp[i] = (BYTE)(i < 384 ? 0 : (i > 384 + 255 ? 255 : i - 384));
+    }
+}
 
 static LPDIRECTDRAWSURFACE7
 CreateOffscreen(
@@ -604,7 +624,8 @@ ReportFrames(
 static int
 Frames(
     LPDIRECTDRAW7 dd,
-    LPDIRECTDRAWSURFACE7 primary
+    LPDIRECTDRAWSURFACE7 primary,
+    BOOL appConverts
     )
 {
     LPDIRECTDRAWSURFACE7 blitSource;
@@ -628,9 +649,7 @@ Frames(
     int workload;
     int i;
 
-    for (i = 0; i < 1024; i++) {
-        g_clamp[i] = (BYTE)(i < 384 ? 0 : (i > 384 + 255 ? 255 : i - 384));
-    }
+    InitClamp();
 
     ZeroMemory(&screen, sizeof(screen));
     screen.dwSize = sizeof(screen);
@@ -667,8 +686,12 @@ Frames(
     key.dwColorSpaceHighValue = COLOR_KEY;
     IDirectDrawSurface7_SetColorKey(keySource, DDCKEY_SRCBLT, &key);
 
-    /* A FourCC surface only helps if the driver converts it; that needs video memory. */
-    video = CreateOffscreen(dd, VIDEO_WIDTH, VIDEO_HEIGHT, FOURCC_YUY2, DDSCAPS_VIDEOMEMORY);
+    /*
+     * A FourCC surface only helps if the driver converts it; that needs video
+     * memory. "frames app" skips it, to time the application's own conversion.
+     */
+    video = appConverts ? NULL
+                        : CreateOffscreen(dd, VIDEO_WIDTH, VIDEO_HEIGHT, FOURCC_YUY2, DDSCAPS_VIDEOMEMORY);
     fourCC = video != NULL;
     if (!fourCC) {
         video = CreateOffscreen(dd, VIDEO_WIDTH, VIDEO_HEIGHT, 0, 0);
@@ -802,6 +825,345 @@ Frames(
     /* Repaint everything, so the console's report is readable in a screenshot. */
     RedrawWindow(NULL, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
     Report("frames: done, hold-off %lu ms\n", r.after.HoldOffMs);
+    return 0;
+}
+
+/* ---- "ddtest yuv": FourCC surfaces and the driver's conversion (DESIGN.md 12.9 step 3) --- */
+
+#define YUV_WIDTH   720
+#define YUV_HEIGHT  480
+#define YUV_TIMED   100
+
+static char g_yuvReport[8192];
+
+/* Collect report lines, to print once the screen checks are done. */
+static void
+YuvNote(
+    const char *format,
+    ...
+    )
+{
+    size_t used = strlen(g_yuvReport);
+    va_list args;
+
+    va_start(args, format);
+    _vsnprintf(g_yuvReport + used, sizeof(g_yuvReport) - 1 - used, format, args);
+    va_end(args);
+}
+
+/* A test pattern over the whole 0..255 range, so that the conversion has to clamp. */
+static BYTE
+YuvLuma(
+    int x,
+    int y
+    )
+{
+    return (BYTE)(x * 7 + y * 3);
+}
+
+static BYTE
+YuvU(
+    int pair,
+    int row
+    )
+{
+    return (BYTE)(pair * 5 + row * 11);
+}
+
+static BYTE
+YuvV(
+    int pair,
+    int row
+    )
+{
+    return (BYTE)(pair * 13 + row * 3 + 77);
+}
+
+/* BT.601 in the same integers as the driver (display\ddraw.c), so pixels match exactly. */
+static DWORD
+YuvToRgb(
+    int y,
+    int u,
+    int v
+    )
+{
+    int c = 298 * (y - 16);
+    int d = u - 128;
+    int e = v - 128;
+
+    return ((DWORD)g_clamp[384 + ((c + 409 * e + 128) >> 8)] << 16) |
+           ((DWORD)g_clamp[384 + ((c - 100 * d - 208 * e + 128) >> 8)] << 8) |
+           g_clamp[384 + ((c + 516 * d + 128) >> 8)];
+}
+
+/* What source pixel (x, y) of the pattern converts to. YV12 shares chroma between row pairs. */
+static DWORD
+YuvExpected(
+    DWORD fourCC,
+    int x,
+    int y
+    )
+{
+    int row = fourCC == FOURCC_YV12 ? y / 2 : y;
+
+    return YuvToRgb(YuvLuma(x, y), YuvU(x / 2, row), YuvV(x / 2, row));
+}
+
+/*
+ * Write the pattern into a surface the way an application would: packed
+ * pairs, or for YV12 the Y plane followed by the V and U planes at half the
+ * pitch. A driver that laid YV12 out differently would fail the checks.
+ */
+static BOOL
+FillYuv(
+    LPDIRECTDRAWSURFACE7 surface,
+    DWORD fourCC
+    )
+{
+    LONG pitch;
+    BYTE *bits = LockAll(surface, &pitch);
+    int x;
+    int y;
+
+    if (bits == NULL) {
+        return FALSE;
+    }
+    if (fourCC == FOURCC_YV12) {
+        BYTE *v = bits + pitch * YUV_HEIGHT;
+        BYTE *u = v + (pitch / 2) * (YUV_HEIGHT / 2);
+
+        for (y = 0; y < YUV_HEIGHT; y++) {
+            for (x = 0; x < YUV_WIDTH; x++) {
+                bits[y * pitch + x] = YuvLuma(x, y);
+            }
+        }
+        for (y = 0; y < YUV_HEIGHT / 2; y++) {
+            for (x = 0; x < YUV_WIDTH / 2; x++) {
+                v[y * (pitch / 2) + x] = YuvV(x, y);
+                u[y * (pitch / 2) + x] = YuvU(x, y);
+            }
+        }
+    } else {
+        int lumaAt = fourCC == FOURCC_YUY2 ? 0 : 1;
+        int chromaAt = 1 - lumaAt;
+
+        for (y = 0; y < YUV_HEIGHT; y++) {
+            BYTE *row = bits + y * pitch;
+
+            for (x = 0; x < YUV_WIDTH; x += 2) {
+                row[x * 2 + lumaAt] = YuvLuma(x, y);
+                row[x * 2 + lumaAt + 2] = YuvLuma(x + 1, y);
+                row[x * 2 + chromaAt] = YuvU(x / 2, y);
+                row[x * 2 + chromaAt + 2] = YuvV(x / 2, y);
+            }
+        }
+    }
+    IDirectDrawSurface7_Unlock(surface, NULL);
+    return TRUE;
+}
+
+/*
+ * Count the pixels in dest on the primary that differ from a nearest-
+ * neighbour conversion of src, sampled the way the driver samples: 16.16
+ * steps starting half a step in. -1 if the primary cannot be read.
+ */
+static int
+CheckYuvBlit(
+    LPDIRECTDRAWSURFACE7 primary,
+    const RECT *dest,
+    const RECT *src,
+    DWORD fourCC
+    )
+{
+    DWORD stepX = ((DWORD)(src->right - src->left) << 16) / (DWORD)(dest->right - dest->left);
+    DWORD stepY = ((DWORD)(src->bottom - src->top) << 16) / (DWORD)(dest->bottom - dest->top);
+    DWORD fy = ((DWORD)src->top << 16) + stepY / 2;
+    DDSURFACEDESC2 desc;
+    int wrong = 0;
+    int x;
+    int y;
+
+    ZeroMemory(&desc, sizeof(desc));
+    desc.dwSize = sizeof(desc);
+    if (FAILED(IDirectDrawSurface7_Lock(primary, (RECT *)dest, &desc,
+                                        DDLOCK_WAIT | DDLOCK_READONLY | DDLOCK_SURFACEMEMORYPTR,
+                                        NULL))) {
+        return -1;
+    }
+    for (y = 0; y < dest->bottom - dest->top; y++, fy += stepY) {
+        const DWORD *row = (const DWORD *)((BYTE *)desc.lpSurface + y * desc.lPitch);
+        DWORD fx = ((DWORD)src->left << 16) + stepX / 2;
+
+        for (x = 0; x < dest->right - dest->left; x++, fx += stepX) {
+            if ((row[x] & 0x00FFFFFF) != YuvExpected(fourCC, fx >> 16, fy >> 16)) {
+                wrong++;
+            }
+        }
+    }
+    IDirectDrawSurface7_Unlock(primary, (RECT *)dest);
+    return wrong;
+}
+
+/* Blit src of surface to dest on the primary and note how many pixels came out wrong. */
+static void
+YuvBlitAndCheck(
+    LPDIRECTDRAWSURFACE7 primary,
+    LPDIRECTDRAWSURFACE7 surface,
+    DWORD fourCC,
+    const char *name,
+    const RECT *dest,
+    const RECT *src
+    )
+{
+    HRESULT hr = IDirectDrawSurface7_Blt(primary, (RECT *)dest, surface, (RECT *)src, DDBLT_WAIT, NULL);
+
+    if (FAILED(hr)) {
+        YuvNote("  %-26s Blt failed: 0x%08lx\n", name, hr);
+    } else {
+        YuvNote("  %-26s %d of %ld pixels wrong\n", name, CheckYuvBlit(primary, dest, src, fourCC),
+                (dest->right - dest->left) * (dest->bottom - dest->top));
+    }
+}
+
+/*
+ * For YUY2, UYVY and YV12: create a video-memory surface, fill it with a
+ * pattern, blit it to the primary 1:1 from an odd corner, shrunk and
+ * stretched, and check every pixel against the same conversion done here.
+ * Also checks a partial lock's pointer and a YUV to YUV copy, then times
+ * conversions of whole frames. Everything is noted first and printed at the
+ * end, since the console can overlap the area being checked.
+ */
+static int
+Yuv(
+    LPDIRECTDRAW7 dd,
+    LPDIRECTDRAWSURFACE7 primary
+    )
+{
+    static const DWORD formats[] = { FOURCC_YUY2, FOURCC_UYVY, FOURCC_YV12 };
+    RECT whole = { 0, 0, YUV_WIDTH, YUV_HEIGHT };
+    RECT oddSrc = { 1, 1, 321, 241 };
+    RECT oddDest = { 40, 320, 360, 560 };
+    RECT shrinkDest = { 40, 320, 540, 653 };
+    RECT stretchSrc = { 100, 50, 420, 290 };
+    RECT stretchDest = { 40, 320, 600, 740 };
+    RECT copySrc = { 0, 0, 320, 240 };
+    RECT lockRect = { 2, 1, 10, 5 };
+    RECT timedDest;
+    DDSURFACEDESC2 screen;
+    DDSURFACEDESC2 desc;
+    VIOGPU_FLUSH_STATS before;
+    VIOGPU_FLUSH_STATS after;
+    int f;
+    int i;
+
+    InitClamp();
+    g_yuvReport[0] = '\0';
+
+    ZeroMemory(&screen, sizeof(screen));
+    screen.dwSize = sizeof(screen);
+    IDirectDrawSurface7_GetSurfaceDesc(primary, &screen);
+    if (screen.dwWidth < 800 || screen.dwHeight < 800) {
+        Report("yuv: the screen is %lux%lu; use at least 800x800\n", screen.dwWidth, screen.dwHeight);
+        return 1;
+    }
+    timedDest.left = 40;
+    timedDest.top = 320;
+    if (screen.dwWidth >= 40 + YUV_WIDTH * 3 / 2 && screen.dwHeight >= 320 + YUV_HEIGHT * 3 / 2) {
+        timedDest.right = timedDest.left + YUV_WIDTH * 3 / 2;
+        timedDest.bottom = timedDest.top + YUV_HEIGHT * 3 / 2;
+    } else {
+        timedDest.right = timedDest.left + YUV_WIDTH;
+        timedDest.bottom = timedDest.top + YUV_HEIGHT;
+    }
+
+    for (f = 0; f < 3; f++) {
+        DWORD fourCC = formats[f];
+        LPDIRECTDRAWSURFACE7 surface = CreateOffscreen(dd, YUV_WIDTH, YUV_HEIGHT, fourCC,
+                                                       DDSCAPS_VIDEOMEMORY);
+        LPDIRECTDRAWSURFACE7 copy;
+        DWORD ms;
+        HRESULT hr;
+
+        if (surface == NULL) {
+            YuvNote("%.4s: no video-memory surface\n", (const char *)&fourCC);
+            continue;
+        }
+        YuvNote("%.4s: %dx%d surface in %s\n", (const char *)&fourCC, YUV_WIDTH, YUV_HEIGHT,
+                SurfacePlace(surface));
+        if (!FillYuv(surface, fourCC)) {
+            YuvNote("  cannot lock the surface\n");
+            IDirectDrawSurface7_Release(surface);
+            continue;
+        }
+
+        /* A partial lock starts lockRect's corner in: 2 bytes a pixel packed, 1 into YV12's Y plane. */
+        ZeroMemory(&desc, sizeof(desc));
+        desc.dwSize = sizeof(desc);
+        if (SUCCEEDED(IDirectDrawSurface7_Lock(surface, NULL, &desc,
+                                               DDLOCK_WAIT | DDLOCK_READONLY | DDLOCK_SURFACEMEMORYPTR,
+                                               NULL))) {
+            BYTE *base = (BYTE *)desc.lpSurface;
+            LONG expected = lockRect.top * desc.lPitch +
+                            lockRect.left * (fourCC == FOURCC_YV12 ? 1 : 2);
+
+            IDirectDrawSurface7_Unlock(surface, NULL);
+            ZeroMemory(&desc, sizeof(desc));
+            desc.dwSize = sizeof(desc);
+            hr = IDirectDrawSurface7_Lock(surface, &lockRect, &desc,
+                                          DDLOCK_WAIT | DDLOCK_READONLY | DDLOCK_SURFACEMEMORYPTR, NULL);
+            if (FAILED(hr)) {
+                YuvNote("  partial lock failed: 0x%08lx\n", hr);
+            } else {
+                LONG got = (LONG)((BYTE *)desc.lpSurface - base);
+
+                IDirectDrawSurface7_Unlock(surface, &lockRect);
+                YuvNote("  partial lock at offset %ld, expected %ld: %s\n", got, expected,
+                        got == expected ? "ok" : "WRONG");
+            }
+        }
+
+        YuvBlitAndCheck(primary, surface, fourCC, "1:1 from (1,1)", &oddDest, &oddSrc);
+        YuvBlitAndCheck(primary, surface, fourCC, "shrunk to 500x333", &shrinkDest, &whole);
+        YuvBlitAndCheck(primary, surface, fourCC, "320x240 stretched to 560x420", &stretchDest,
+                        &stretchSrc);
+
+        /* Copy to a second surface of the same format, then show that one. */
+        copy = CreateOffscreen(dd, YUV_WIDTH, YUV_HEIGHT, fourCC, DDSCAPS_VIDEOMEMORY);
+        if (copy == NULL) {
+            YuvNote("  copy: no second surface\n");
+        } else {
+            hr = IDirectDrawSurface7_Blt(copy, &whole, surface, &whole, DDBLT_WAIT, NULL);
+            if (FAILED(hr)) {
+                YuvNote("  copy to a %.4s surface failed: 0x%08lx\n", (const char *)&fourCC, hr);
+            } else {
+                YuvBlitAndCheck(primary, copy, fourCC, "copied, then 1:1", &oddDest, &copySrc);
+            }
+            IDirectDrawSurface7_Release(copy);
+        }
+
+        /* Conversion speed: whole frames, nothing uploaded in between. */
+        Sleep(200);
+        FlushControl(VIOGPU_HOLDOFF_KEEP, 2000 + f, &before);
+        ms = GetTickCount();
+        for (i = 0; i < YUV_TIMED; i++) {
+            hr = IDirectDrawSurface7_Blt(primary, &timedDest, surface, &whole, DDBLT_WAIT, NULL);
+            if (FAILED(hr)) {
+                break;
+            }
+        }
+        ms = GetTickCount() - ms;
+        FlushControl(VIOGPU_HOLDOFF_KEEP, ms, &after);
+        YuvNote("  %d frames to %ldx%ld in %lu ms (%lu.%lu fps), %lu submits\n", i,
+                timedDest.right - timedDest.left, timedDest.bottom - timedDest.top, ms,
+                ms ? i * 1000 / ms : 0, ms ? (i * 10000 / ms) % 10 : 0,
+                after.Submits - before.Submits);
+
+        IDirectDrawSurface7_Release(surface);
+    }
+
+    RedrawWindow(NULL, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+    Report("%s", g_yuvReport);
+    Report("yuv: done\n");
     return 0;
 }
 
@@ -945,6 +1307,7 @@ main(
     BOOL bench = argc > 1 && lstrcmpiA(argv[1], "bench") == 0;
     BOOL framesMode = argc > 1 && lstrcmpiA(argv[1], "frames") == 0;
     BOOL sourceMode = argc > 1 && lstrcmpiA(argv[1], "source") == 0;
+    BOOL yuvMode = argc > 1 && lstrcmpiA(argv[1], "yuv") == 0;
     BOOL burst = argc > 1 && lstrcmpiA(argv[1], "burst") == 0;
     BOOL paths = argc > 1 && lstrcmpiA(argv[1], "paths") == 0;
     DWORD started;
@@ -983,9 +1346,10 @@ main(
         return 1;
     }
 
-    if (bench || framesMode || sourceMode) {
+    if (bench || framesMode || sourceMode || yuvMode) {
         int result = bench ? Bench(primary, argc > 2 ? (ULONG)atoi(argv[2]) : 1)
-                   : framesMode ? Frames(dd, primary)
+                   : framesMode ? Frames(dd, primary, argc > 2 && lstrcmpiA(argv[2], "app") == 0)
+                   : yuvMode ? Yuv(dd, primary)
                    : Source(dd, primary);
 
         Sleep(60000);       /* keep the console up for a screenshot */

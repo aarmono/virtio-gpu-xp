@@ -5,6 +5,13 @@ TARGETLIBS=$(TARGETLIBS) $(SDK_LIB_PATH)\libcntpr.lib
 
 MSC_WARNING_LEVEL=/W3 /WX
 
+# Free builds favour speed over size (DESIGN.md 12.11); the WDK default is
+# /Oxs. The WDK appends /Oy- after this, so frame-pointer omission for the
+# blit loops is turned on with a pragma in ddraw.c instead.
+!if $(FREEBUILD)
+MSC_OPTIMIZATION=/Oxt
+!endif
+
 INCLUDES=..\inc;$(DDK_INC_PATH)
 
 SOURCES=enable.c \
