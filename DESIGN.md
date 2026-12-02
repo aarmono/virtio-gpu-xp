@@ -21,7 +21,7 @@ Tested in an XP SP3 guest under QEMU 11.1 (TCG), driven headless by keystrokes a
 | Transport, bring-up, mode list, mode set (sections 3, 5.1, 5.2) | Working |
 | Drawing hooks and flush (sections 5.3, 8, 9.3) | Working; coalescing seen once in about 40,000 flushes (section 8) |
 | Hardware cursor (sections 5.4, 5.5, 9.4) | Working as far as the host trace shows; on-screen appearance not checked |
-| Reset and power (section 5.7) | Full-screen text and back works, as does the reset at shutdown; standby, hibernate and the bugcheck screen not exercised |
+| Reset and power (section 5.7) | Full-screen text and back works, as do the reset at shutdown, hibernate and resume, and the bugcheck screen. **Standby (S3) is refused by the driver**, because waking from it ends in a bugcheck |
 | Mode change at run time | Not exercised |
 | Host resize, `DrvEscape`, `viogpusvc.exe` (section 5.6) | Working: the guest follows an SDL window through standard and arbitrary sizes |
 | DirectDraw stub and video-memory sharing (sections 7, 9.5) | Working windowed, including `dxdiag`'s windowed tests. `dxdiag`'s full-screen test cannot run: it needs 16-bit colour, which is out of scope |
@@ -49,7 +49,7 @@ The display driver talks to the miniport only through `EngDeviceIoControl`.
 | 3 | ISR status | INTx cause; reading clears it |
 | 4 | Device config | `events_read`, `events_clear`, `num_scanouts`, `num_capsets` |
 
-- **Interrupts:** INTx only (XP has no MSI-X). The line may be shared: `HwInterrupt` reads ISR status, returns `FALSE` if it is zero, otherwise queues a DPC. Bit 0 means a queue has used buffers; bit 1 means a config change.
+- **Interrupts:** INTx only (XP has no MSI-X). The line may be shared: `HwInterrupt` reads ISR status, returns `FALSE` if it is zero or has any bit set beyond the two defined ones, otherwise queues a DPC. The second test matters after standby: until the PCI driver restores the card's memory decoding the read returns `0xFF`, and treating that as a status claimed interrupts belonging to other devices on the line and crashed the guest. Bit 0 means a queue has used buffers; bit 1 means a config change.
 - **Virtqueues:** split rings only. Queue 0 is `controlq`, queue 1 is `cursorq`.
 - **Features to accept:** `VIRTIO_F_VERSION_1` (bit 32) and `VIRTIO_GPU_F_EDID` (bit 1). Do not accept `VIRTIO_GPU_F_VIRGL`, indirect descriptors or event-index; none are needed and each adds code.
 - **Transport code:** written directly against videoprt (`VideoPortGetBusData`, `VideoPortGetAccessRanges`, `VideoPortGetDeviceBase`); the `VirtIO` library from `kvm-guest-drivers-windows` is not used. The one import outside videoprt is `MmGetPhysicalAddress` from `ntoskrnl.exe`, since videoprt has no call that returns a physical address for RAM.
@@ -94,7 +94,7 @@ Errors are `0x1200`–`0x1205` (unspecified, out of memory, invalid scanout, inv
 
 **Descriptor layout:** on `controlq`, one device-readable descriptor for the request (two for `ATTACH_BACKING`, whose entry array is separate), then one device-writable descriptor for the response. Descriptors are assigned statically per request type (synchronous command, flush pair, cursor transfer), so the head index in a used-ring entry says which request completed and fences are unnecessary.
 
-On `cursorq` the driver sends a single device-readable descriptor with no response buffer, despite the response column above. That follows memory of how QEMU and Linux treat that queue, and QEMU accepts it. **Verify** against `virtio_gpu_handle_cursor`.
+On `cursorq` the driver sends a single device-readable descriptor with no response buffer, despite the response column above. **Confirmed** in QEMU's `virtio_gpu_handle_cursor`: it reads exactly 56 bytes (`sizeof(struct virtio_gpu_update_cursor)`) from the device-readable part, for `MOVE_CURSOR` as well as `UPDATE_CURSOR`, never touches a device-writable descriptor, and completes the element with a used length of 0. A shorter buffer is dropped without any error reaching the guest.
 
 ## 5. Command sequences
 
@@ -153,7 +153,7 @@ Per shape change:
 
 If a new shape arrives while a transfer is in flight, the buffer is marked dirty and transferred again on completion. The position sent to the device is the image's top-left corner, the hot spot's screen position minus the hot spot.
 
-The two queues are not ordered relative to each other, so step 3 must wait for step 2 to complete. The host takes a snapshot of the pixels at `UPDATE_CURSOR`, so reusing resource 2 for every shape is fine. **Verify** in QEMU's `update_cursor` path.
+The two queues are not ordered relative to each other, so step 3 must wait for step 2 to complete. The host takes a snapshot of the pixels at `UPDATE_CURSOR`, so reusing resource 2 for every shape is fine. **Confirmed** in QEMU's `update_cursor`: it copies the resource's host image into its own 64×64 cursor at that moment. Three more facts from the same code: the resource must be exactly 64×64, or the copy is skipped silently and the old shape stays; `resource_id` is passed on as the visible flag for both commands, so 0 hides the cursor and `MOVE_CURSOR` must carry the real id to keep it shown; and an out-of-range `scanout_id` is ignored silently. The driver already does all three.
 
 ### 5.5 Cursor move and hide (`DrvMovePointer`)
 
@@ -179,9 +179,11 @@ Deferring the work to the poll keeps `GET_DISPLAY_INFO` out of the DPC, at the c
 
 ### 5.7 Reset, text mode and power
 
-- **`HwResetHw` (bugcheck, shutdown) and `IOCTL_VIDEO_RESET_DEVICE` (full-screen text):** write status `0`. A virtio reset returns `virtio-vga` to VGA mode: confirmed for full-screen text, where a console switched with Alt+Enter shows VGA text and switching back restores the desktop and the cursor. The bugcheck path is still to verify. No allocation, no waiting, no interrupts in `HwResetHw`.
+- **`HwResetHw` (bugcheck, shutdown) and `IOCTL_VIDEO_RESET_DEVICE` (full-screen text):** write status `0`. A virtio reset returns `virtio-vga` to VGA mode: confirmed for full-screen text, where a console switched with Alt+Enter shows VGA text and switching back restores the desktop and the cursor. The bugcheck path is confirmed too: a crash forced with right Ctrl + Scroll Lock (`CrashOnCtrlScroll`) shows XP's blue screen in VGA mode. No allocation, no waiting, no interrupts in `HwResetHw`.
 - **`DrvAssertMode(TRUE)` after a reset:** the display driver only asks for the mode again. The miniport replays 5.1 steps 2–6, then 5.2, then the cursor setup and the last shape, which it still holds in the cursor buffer.
 - **`HwSetPowerState`:** treat every state except on and hibernate as a reset. Nothing is done on D0; the next mode set replays the sequence.
+  - **Hibernate (S4): works.** The guest writes its image, powers off, and on the next boot resumes to the logon screen with the session intact; the mode and cursor are replayed.
+  - **Standby (S3): refused.** `HwGetPowerState` returns `ERROR_INVALID_FUNCTION` for every adapter state except on, hibernate and shutdown. XP still lists S3 as available, but a standby request is vetoed with a "System Standby Failed" dialog naming the driver, and the guest keeps running. Hibernate and shutdown are unaffected. The reason is that waking does not work: if the driver allows standby, XP enters it (it never does with the stock VGA or Cirrus drivers), but waking fails. With the interrupt fix in section 3 the guest resumes and runs for a while, then makes a video BIOS call (`int 10h`, `AX=0012h`, the HAL's display reset) that faults inside the VGA BIOS, and stops with a bugcheck that cannot be displayed. The miniport is not asked to power up before that point. Not yet known: what triggers the display reset, and why the BIOS call fails after an S3 wake when the same call works for a forced bugcheck. A kernel debugger is the next step; to reproduce, make `HwGetPowerState` return `NO_ERROR` again.
 
 ## 6. Miniport interface
 
@@ -341,8 +343,8 @@ One spin lock covers both virtqueues, the request buffers and the flush and curs
 
 1. ~~`GCAPS2_SYNCTIMER` period on XP SP3 (section 8).~~ Answered: about 75 ms in the test guest, so the sync timer is not used.
 2. ~~Whether a system-space framebuffer is acceptable to win32k, and the correct surface-creation pattern (sections 7 and 9.2).~~ Answered: yes, with the `iType` caveat in 9.2.
-3. ~~Whether a virtio reset reliably returns `virtio-vga` to VGA mode, including for full-screen DOS sessions (section 5.7).~~ Answered for full-screen text: yes. The bugcheck screen is still unchecked.
-4. Cursor alpha premultiplication and whether `UPDATE_CURSOR` snapshots the resource (sections 5.4 and 9.4). Still open: the cursor has only been checked through QEMU's trace, not on screen.
+3. ~~Whether a virtio reset reliably returns `virtio-vga` to VGA mode, including for full-screen DOS sessions (section 5.7).~~ Answered: yes, for full-screen text and for the bugcheck screen.
+4. Cursor alpha premultiplication (section 9.4). Still open. The snapshot half of this question is answered: `UPDATE_CURSOR` does snapshot the resource (section 5.4). QEMU's device code copies the 32-bit pixels unchanged, so how alpha is read is decided by each QEMU display front end, which has not been checked.
 5. ~~BAR layout of `virtio-vga` and whether any videoprt access-range claim conflicts with the VGA resources that `vga.sys` or `vgapnp.sys` already hold.~~ Answered: layout in section 3; claiming the PCI resources with `VgaCompatible` 0 in the INF coexists with the VGA side, and XP falls back to VGA if the miniport fails to start.
 6. ~~Which older `kvm-guest-drivers-windows` tag has the modern-transport `VirtIO` library still building with WDK 7.1.~~ Moot: the transport was written directly (section 3).
 

@@ -11,6 +11,7 @@ It is a hobby-grade driver that has only been run in one test guest. It is unsig
 - Hardware cursor for monochrome, colour and alpha shapes. Cursors that invert the screen (the text I-beam) fall back to a software cursor.
 - Host-driven resize: resize the QEMU window and the guest desktop follows.
 - DirectDraw with no acceleration, including direct access to the primary surface.
+- Full-screen text consoles, hibernate and resume, and the bugcheck screen.
 
 Not supported: 3D, 8bpp and 16bpp modes, more than one monitor, XP x64.
 
@@ -117,11 +118,11 @@ Get-DriverLog -Brief | Select-Object -Last 5
 
 ## Known gaps
 
-- Never exercised: standby and hibernate, the bugcheck screen.
+- **No standby.** The driver refuses it: XP shows "System Standby Failed" and keeps running. Waking from standby ended in a bugcheck and the cause was not found. Hibernate works. See [DESIGN.md](DESIGN.md) section 5.7.
 - DirectDraw applications that need 16-bit colour do not run, which includes `dxdiag`'s full-screen DirectDraw test and many older full-screen games. The driver offers 32bpp modes only; `dxdiag`'s windowed tests pass.
 - The miniport merges flush requests that arrive while one is in flight, but under emulation the host is nearly always faster than the guest: one merge in about 40,000 flushes. That path has had very little exercise.
 - `DrvResetPDEV` is not implemented. The miniport replays the cursor after a mode change, which may make it unnecessary.
-- The cursor queue's wire format and `UPDATE_CURSOR`'s snapshot behaviour were written from memory of QEMU and Linux, not checked against source.
+- Whether QEMU's display front ends expect premultiplied cursor alpha has not been checked; the driver passes XP's alpha cursors through unchanged.
 - Seen once and not reproduced: after a resolution change the hardware cursor vanished until the next cursor-shape change. The guest was not hiding it, so QEMU's window is the suspect.
 
 ## Licence

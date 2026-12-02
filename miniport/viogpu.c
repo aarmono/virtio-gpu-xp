@@ -1640,6 +1640,17 @@ ViogpuInterrupt(
     if (isr == 0) {
         return FALSE;
     }
+
+    /*
+     * Only two bits are defined. Anything else is not a status: on waking
+     * from standby the card's memory decoding is off until the PCI driver
+     * restores it, and the read returns 0xFF. The interrupt line is shared,
+     * so claiming such an interrupt would take it from the device that
+     * raised it.
+     */
+    if (isr & ~(VIRTIO_ISR_QUEUE | VIRTIO_ISR_CONFIG)) {
+        return FALSE;
+    }
     if (isr & VIRTIO_ISR_CONFIG) {
         /* Picked up by the next IOCTL_VIOGPU_GET_PREFERRED_MODE. */
         ext->DisplayEventPending = TRUE;
@@ -1674,8 +1685,24 @@ ViogpuGetPowerState(
     )
 {
     UNREFERENCED_PARAMETER(HwDeviceExtension);
-    UNREFERENCED_PARAMETER(HwId);
-    UNREFERENCED_PARAMETER(VideoPowerControl);
+
+    /*
+     * Refuse the adapter's sleeping states so that XP does not offer standby,
+     * as the stock VGA driver does. Waking from S3 ends in a bugcheck
+     * (DESIGN.md 5.7). Hibernate and shutdown power the machine off and come
+     * back through a normal boot, so they stay allowed. The monitor child may
+     * take any state; nothing is done for it.
+     */
+    if (HwId == DISPLAY_ADAPTER_HW_ID) {
+        switch (VideoPowerControl->PowerState) {
+        case VideoPowerOn:
+        case VideoPowerHibernate:
+        case VideoPowerShutdown:
+            return NO_ERROR;
+        default:
+            return ERROR_INVALID_FUNCTION;
+        }
+    }
     return NO_ERROR;
 }
 

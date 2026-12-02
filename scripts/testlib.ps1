@@ -71,7 +71,11 @@ function Start-TestVm {
     param(
         [ValidateSet('none', 'sdl', 'gtk')][string]$Display = 'none',
         [ValidateSet('chk', 'fre')][string]$Config = 'chk',
-        [switch]$Persist
+        [switch]$Persist,
+        # Extra QEMU arguments. '-no-shutdown' keeps QEMU (and a throwaway
+        # boot's disk overlay) alive when the guest powers off, which a
+        # hibernate test needs: 'system_reset' then 'cont' boots it again.
+        [string]$ExtraArgs = ''
     )
 
     $disk = Join-Path $script:TestRoot 'vm\xp.qcow2'
@@ -105,6 +109,7 @@ function Start-TestVm {
         "-qmp tcp:127.0.0.1:$script:TestQmpPort,server,nowait"
     ) -join ' '
     if (-not $Persist) { $arguments = "-snapshot $arguments" }
+    if ($ExtraArgs) { $arguments = "$arguments $ExtraArgs" }
 
     $style = if ($Display -eq 'none') { 'Hidden' } else { 'Normal' }
     $process = Start-Process (Join-Path $script:TestQemuDir 'qemu-system-i386.exe') -ArgumentList $arguments `
