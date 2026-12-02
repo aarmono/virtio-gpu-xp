@@ -25,7 +25,7 @@ Tested in an XP SP3 guest under QEMU 11.1 (TCG), driven headless by keystrokes a
 | Mode change at run time | Not exercised |
 | Host resize, `DrvEscape`, `viogpusvc.exe` (section 5.6) | Working: the guest follows an SDL window through standard and arbitrary sizes |
 | DirectDraw stub and video-memory sharing (sections 7, 9.5) | Working windowed, including `dxdiag`'s windowed tests. `dxdiag`'s full-screen test cannot run: it needs 16-bit colour, which is out of scope |
-| `DrvResetPDEV` | Not started |
+| `DrvResetPDEV` | Not needed; see section 9.1 |
 
 ## 2. Components
 
@@ -255,7 +255,7 @@ Steps 3 and 4 run under one spin lock, using preallocated request and response b
 | `DrvGetModes` | From the miniport's mode list |
 | `DrvEnableSurface`, `DrvDisableSurface` | Sets the mode, obtains the framebuffer address, creates and associates the surface (9.2) |
 | `DrvAssertMode` | `FALSE`: reset device. `TRUE`: replay mode and cursor |
-| `DrvResetPDEV` | Not implemented. Carries cursor state across a mode change |
+| `DrvResetPDEV` | Not implemented, and not needed: the PDEV holds nothing worth carrying across a mode change. **Confirmed:** after a host resize GDI calls `DrvSetPointerShape` on the new PDEV by itself, and the cursor moves again |
 | `DrvSetPointerShape`, `DrvMovePointer` | Section 9.4 |
 | `DrvEscape` | `VIOGPU_ESCAPE_GET_PREFERRED_MODE` for the resize helper, and `QUERYESCSUPPORT` for it |
 | `DrvGetDirectDrawInfo`, `DrvEnableDirectDraw`, `DrvDisableDirectDraw` | Section 9.5 |
@@ -282,9 +282,9 @@ Every hook does the same three things: check that the destination is the primary
 | `HOOK_TEXTOUT` | `DrvTextOut` | `EngTextOut` | Union of `pstro->rclBkGround`, `prclOpaque` and `prclExtra` |
 | `HOOK_PAINT` | `DrvPaint` | `EngPaint` | `pco->rclBounds` |
 | `HOOK_LINETO` | `DrvLineTo` | `EngLineTo` | `prclBounds` |
-| `HOOK_STROKEPATH` | `DrvStrokePath` | `EngStrokePath` | Clip bounds |
-| `HOOK_FILLPATH` | `DrvFillPath` | `EngFillPath` | Clip bounds |
-| `HOOK_STROKEANDFILLPATH` | `DrvStrokeAndFillPath` | `EngStrokeAndFillPath` | Clip bounds |
+| `HOOK_STROKEPATH` | `DrvStrokePath` | `EngStrokePath` | Path bounds |
+| `HOOK_FILLPATH` | `DrvFillPath` | `EngFillPath` | Path bounds |
+| `HOOK_STROKEANDFILLPATH` | `DrvStrokeAndFillPath` | `EngStrokeAndFillPath` | Path bounds |
 | `HOOK_ALPHABLEND` | `DrvAlphaBlend` | `EngAlphaBlend` | `prclDest` |
 | `HOOK_TRANSPARENTBLT` | `DrvTransparentBlt` | `EngTransparentBlt` | `prclDst` |
 | `HOOK_GRADIENTFILL` | `DrvGradientFill` | `EngGradientFill` | `prclExtents` |
@@ -292,7 +292,8 @@ Every hook does the same three things: check that the destination is the primary
 Rules for bounds:
 
 - **Destination check:** `DrvCopyBits` and the blits are also called with the screen as the source only. Those calls must not dirty anything. See 9.2 for how the primary is recognised.
-- **Clip bounds:** use `pco->rclBounds` when `pco` is non-null and `iDComplexity` is not `DC_TRIVIAL`; otherwise fall back to the whole screen. This is deliberately loose for the path calls; tighten with `PATHOBJ_vGetBounds` plus pen width later if profiling shows it matters.
+- **Clip bounds:** use `pco->rclBounds` when `pco` is non-null and `iDComplexity` is not `DC_TRIVIAL`; otherwise fall back to the whole screen.
+- **Path bounds:** `PATHOBJ_vGetBounds`, rounded outwards from 28.4 fixed point, plus two pixels on each side when a cosmetic (one-pixel) pen is involved. A geometric pen falls back to clip bounds: its width is in world units and a mitred corner can reach far past the path. **Confirmed** with `ddtest paths`, which draws thin, dotted, wide and mitred shapes and then forces a full-screen flush; host screenshots before and after the flush matched everywhere the shapes were.
 - **Intersect** every rectangle with `pco->rclBounds` when a clip is present.
 - **Normalize:** the stretch calls can pass rectangles with `left > right` or `top > bottom`.
 
@@ -306,13 +307,13 @@ Rules for bounds:
 | `SPS_ALPHA` (32bpp with alpha) | Convert from premultiplied to straight alpha into the BGRA buffer. GDI documents these pointers as premultiplied; QEMU passes cursor pixels unchanged to its front ends, and SDL and GTK take straight alpha |
 | Colour (`psoColor` plus AND mask) | Translate through `pxlo` to 32bpp; alpha 0 where the AND bit is 1, else 255 |
 | Monochrome (`psoMask` only, AND rows then XOR rows) | AND 0, XOR 0: opaque black. AND 0, XOR 1: opaque white. AND 1, XOR 0: transparent |
-| Monochrome with any AND 1, XOR 1 pixel (invert) | Not expressible in ARGB. First version: decline. Later: approximate with a black pixel and white outline so the I-beam stays on the hardware path |
+| Monochrome with any AND 1, XOR 1 pixel (invert) | Not expressible in ARGB, so approximated: an inverting pixel becomes opaque black and the transparent pixels around it (all eight neighbours) opaque white. The shape is drawn one pixel down and right to make room for the outline, and the hot spot moves with it. Declined only if the shape is larger than 62×62 |
 
 Clear the unused part of the 64×64 buffer to transparent on every shape change.
 
 `GCAPS_ASYNCMOVE` lets GDI call `DrvMovePointer` without waiting for drawing to finish. It is worth enabling once the move path is known to touch only the cursor queue and its own lock. It is not enabled yet.
 
-**Observed:** XP's default arrow arrives first as a monochrome shape and then as a 32bpp alpha shape with a drop shadow (hot spot 13,13); both are accepted. The I-beam uses inversion and is declined, so it is a software cursor drawn through the hooks, and the hardware cursor is hidden while it is up. Colour shapes are translated from 1, 4, 8, 16, 24 or 32 bpp.
+**Observed:** XP's default arrow arrives first as a monochrome shape and then as a 32bpp alpha shape with a drop shadow (hot spot 13,13); both are accepted. The I-beam uses inversion; it goes out as a black beam with a white outline (hot spot 11,11 after the one-pixel shift), and the host trace shows the update and the moves that follow. How it looks in a QEMU window has not been checked. Colour shapes are translated from 1, 4, 8, 16, 24 or 32 bpp.
 
 ### 9.5 DirectDraw
 

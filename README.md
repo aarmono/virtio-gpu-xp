@@ -8,7 +8,7 @@ It is a hobby-grade driver that has only been run in one test guest. It is unsig
 
 - Desktop at 32bpp in any size from 640×480 to 1920×1200.
 - Dirty-rectangle updates, sent asynchronously and merged while one is in flight.
-- Hardware cursor for monochrome, colour and alpha shapes. Cursors that invert the screen (the text I-beam) fall back to a software cursor.
+- Hardware cursor for monochrome, colour and alpha shapes. Cursors that invert the screen (the text I-beam) are drawn black with a white outline instead.
 - Host-driven resize: resize the QEMU window and the guest desktop follows.
 - DirectDraw with no acceleration, including direct access to the primary surface.
 - Full-screen text consoles, hibernate and resume, and the bugcheck screen.
@@ -25,7 +25,7 @@ Not supported: 3D, 8bpp and 16bpp modes, more than one monitor, XP x64.
 | `display\` | `viogpud.dll` | GDI display driver: surface, drawing hooks, pointer, DirectDraw |
 | `tools\viogpusvc\` | `viogpusvc.exe` | Resize helper, started at logon |
 | `tools\drvinst\` | `drvinst.exe` | Installs the driver in the guest without the hardware wizard |
-| `tools\ddtest\` | `ddtest.exe` | DirectDraw test: draws a striped block through a locked primary surface; `ddtest burst` hammers lock and unlock |
+| `tools\ddtest\` | `ddtest.exe` | DirectDraw test: draws a striped block through a locked primary surface; `ddtest burst` hammers lock and unlock; `ddtest paths` draws GDI lines and shapes to check their dirty rectangles |
 | `inc\` | | Private IOCTLs shared by the drivers and the helper |
 | `scripts\` | | Guest management and test helpers |
 
@@ -121,7 +121,7 @@ Get-DriverLog -Brief | Select-Object -Last 5
 - **No standby.** The driver refuses it: XP shows "System Standby Failed" and keeps running. Waking from standby ended in a bugcheck and the cause was not found. Hibernate works. See [DESIGN.md](DESIGN.md) section 5.7.
 - DirectDraw applications that need 16-bit colour do not run, which includes `dxdiag`'s full-screen DirectDraw test and many older full-screen games. The driver offers 32bpp modes only; `dxdiag`'s windowed tests pass.
 - The miniport merges flush requests that arrive while one is in flight, but under emulation the host is nearly always faster than the guest: one merge in about 40,000 flushes. That path has had very little exercise.
-- `DrvResetPDEV` is not implemented. The miniport replays the cursor after a mode change, which may make it unnecessary.
+- The outlined I-beam has been checked in the driver log and QEMU's cursor trace, not by eye in a QEMU window.
 - Alpha cursors are converted from XP's premultiplied pixels to straight alpha for QEMU. The difference has not been checked on screen: XP's stock cursors look the same either way, so it would take a cursor with partly transparent coloured pixels.
 - Seen once and not reproduced: after a resolution change the hardware cursor vanished until the next cursor-shape change. The guest was not hiding it, so QEMU's window is the suspect.
 

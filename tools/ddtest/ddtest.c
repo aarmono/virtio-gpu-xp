@@ -10,6 +10,11 @@
  * times as fast as it can. Each unlock asks for a full-screen flush, which is
  * the quickest way to make requests arrive while one is still in flight; the
  * miniport's flush counters in the debug log then show requests above submits.
+ *
+ * "ddtest paths" draws GDI lines, curves and shapes on the screen, waits, then
+ * makes the driver send the whole screen and waits again. A host screenshot
+ * taken in each wait should be the same; a difference means the driver sent
+ * too small a rectangle for one of the shapes.
  */
 
 #define INITGUID
@@ -39,6 +44,77 @@ Report(
 }
 
 #define BURST_CYCLES 3000
+#define PATHS_PAUSE_MS 12000
+
+/*
+ * Draw lines, curves and filled shapes on the screen with plain GDI: thin and
+ * wide pens, dashes, sharp mitred corners. These reach the display driver as
+ * path calls, whose dirty rectangles it has to work out for itself.
+ */
+static void
+DrawPaths(
+    void
+    )
+{
+    static const POINT zigzag[] = { {440, 420}, {520, 330}, {540, 420}, {620, 330}, {640, 420} };
+    static const POINT spike[] = { {700, 520}, {860, 400}, {705, 500} };
+    static const POINT curve[] = { {440, 540}, {500, 440}, {580, 640}, {660, 540} };
+    static const POINT star[] = { {780, 70}, {810, 200}, {700, 120}, {860, 120}, {750, 200} };
+    HDC dc = GetDC(NULL);
+    LOGBRUSH brush;
+    HPEN pen;
+    HGDIOBJ oldPen;
+    HGDIOBJ oldBrush;
+
+    brush.lbStyle = BS_SOLID;
+    brush.lbHatch = 0;
+
+    /* Thin outline, nothing inside. */
+    pen = CreatePen(PS_SOLID, 0, RGB(255, 0, 0));
+    oldPen = SelectObject(dc, pen);
+    oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+    Ellipse(dc, 430, 70, 630, 220);
+    MoveToEx(dc, 430, 230, NULL);
+    LineTo(dc, 630, 300);
+    PolyBezier(dc, curve, 4);
+    SelectObject(dc, oldPen);
+    DeleteObject(pen);
+
+    /* Dotted thin pen. */
+    pen = CreatePen(PS_DOT, 0, RGB(255, 255, 0));
+    SelectObject(dc, pen);
+    Polyline(dc, zigzag, 5);
+    SelectObject(dc, oldPen);
+    DeleteObject(pen);
+
+    /* Fill only. */
+    SelectObject(dc, GetStockObject(NULL_PEN));
+    SelectObject(dc, GetStockObject(WHITE_BRUSH));
+    SetPolyFillMode(dc, WINDING);
+    Polygon(dc, star, 5);
+
+    /* Wide pen and fill together. */
+    pen = CreatePen(PS_SOLID, 9, RGB(0, 255, 0));
+    SelectObject(dc, pen);
+    SelectObject(dc, GetStockObject(GRAY_BRUSH));
+    Ellipse(dc, 660, 230, 860, 360);
+    RoundRect(dc, 890, 70, 990, 220, 40, 40);
+    SelectObject(dc, oldPen);
+    DeleteObject(pen);
+
+    /* Wide pen with a mitred spike that reaches far past its end point. */
+    brush.lbColor = RGB(0, 255, 255);
+    pen = ExtCreatePen(PS_GEOMETRIC | PS_SOLID | PS_JOIN_MITER | PS_ENDCAP_SQUARE, 15, &brush, 0, NULL);
+    SetMiterLimit(dc, 20.0f, NULL);
+    SelectObject(dc, pen);
+    SelectObject(dc, GetStockObject(NULL_BRUSH));
+    Polyline(dc, spike, 3);
+    SelectObject(dc, oldPen);
+    DeleteObject(pen);
+
+    SelectObject(dc, oldBrush);
+    ReleaseDC(NULL, dc);
+}
 
 int __cdecl
 main(
@@ -47,6 +123,7 @@ main(
     )
 {
     BOOL burst = argc > 1 && lstrcmpiA(argv[1], "burst") == 0;
+    BOOL paths = argc > 1 && lstrcmpiA(argv[1], "paths") == 0;
     DWORD started;
     int cycle;
     LPDIRECTDRAW7 dd = NULL;
@@ -89,6 +166,31 @@ main(
     if (FAILED(hr)) {
         Report("CreateSurface(primary) failed: 0x%08lx\n", hr);
         return 1;
+    }
+
+    if (paths) {
+        DrawPaths();
+        Report("paths: drawn; take the first screenshot\n");
+        Sleep(PATHS_PAUSE_MS);
+
+        /* A full-screen lock and unlock makes the driver send everything. */
+        ZeroMemory(&desc, sizeof(desc));
+        desc.dwSize = sizeof(desc);
+        hr = IDirectDrawSurface7_Lock(primary, NULL, &desc, DDLOCK_WAIT | DDLOCK_SURFACEMEMORYPTR, NULL);
+        if (FAILED(hr)) {
+            Report("paths: Lock failed: 0x%08lx\n", hr);
+            return 1;
+        }
+        IDirectDrawSurface7_Unlock(primary, NULL);
+        Report("paths: whole screen sent; take the second screenshot\n");
+        Sleep(PATHS_PAUSE_MS);
+
+        IDirectDrawSurface7_Release(primary);
+        IDirectDraw7_Release(dd);
+        if (g_log != NULL) {
+            fclose(g_log);
+        }
+        return 0;
     }
 
     if (burst) {

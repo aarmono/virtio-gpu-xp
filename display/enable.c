@@ -1,7 +1,8 @@
 /*
  * Driver, PDEV, mode and surface management. DESIGN.md sections 9.1 and 9.2.
  *
- * Not here yet: DrvResetPDEV.
+ * There is no DrvResetPDEV: the PDEV holds nothing to carry across a mode
+ * change, and GDI sets the pointer shape again on the new one.
  */
 
 #include "driver.h"

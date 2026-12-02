@@ -63,49 +63,88 @@ vSendMove(
  * Monochrome pointer: psoMask holds the AND rows followed by the XOR rows.
  *   AND 0, XOR 0: black      AND 0, XOR 1: white
  *   AND 1, XOR 0: transparent AND 1, XOR 1: invert the screen
- * Inversion has no B,G,R,A equivalent, so a shape that uses it is declined.
+ *
+ * Inversion has no B,G,R,A equivalent. It is approximated: an inverting pixel
+ * becomes black, and the transparent pixels around it become white, so the
+ * shape (the text I-beam, mostly) shows on any background. The outline needs
+ * a pixel of room on every side, so such a shape is drawn one pixel down and
+ * to the right; *pcShift tells the caller to move the hot spot to match.
  */
 static BOOL
 bConvertMono(
     PPDEV ppdev,
-    SURFOBJ *psoMask
+    SURFOBJ *psoMask,
+    LONG *pcShift
     )
 {
     LONG cx = psoMask->sizlBitmap.cx;
     LONG cy = psoMask->sizlBitmap.cy / 2;
+    LONG cShift = 0;
     LONG x;
     LONG y;
+    LONG dx;
+    LONG dy;
 
+    *pcShift = 0;
     if (psoMask->iBitmapFormat != BMF_1BPP || psoMask->pvScan0 == NULL ||
         cx > VIOGPU_CURSOR_SIZE || cy > VIOGPU_CURSOR_SIZE) {
         return FALSE;
     }
 
-    for (y = 0; y < cy; y++) {
+    for (y = 0; y < cy && cShift == 0; y++) {
         const BYTE *pjAnd = pjScan(psoMask, y);
         const BYTE *pjXor = pjScan(psoMask, y + cy);
 
         for (x = 0; x < cx; x++) {
             if (bMaskBit(pjAnd, x) && bMaskBit(pjXor, x)) {
-                return FALSE;
+                cShift = 1;
+                break;
             }
         }
+    }
+    if (cShift != 0 && (cx + 2 > VIOGPU_CURSOR_SIZE || cy + 2 > VIOGPU_CURSOR_SIZE)) {
+        return FALSE;
     }
 
     memset(ppdev->pjCursor, 0, VIOGPU_CURSOR_SIZE * VIOGPU_CURSOR_SIZE * 4);
     for (y = 0; y < cy; y++) {
         const BYTE *pjAnd = pjScan(psoMask, y);
         const BYTE *pjXor = pjScan(psoMask, y + cy);
-        ULONG *pulDst = pulCursorRow(ppdev, y);
+        ULONG *pulDst = pulCursorRow(ppdev, y + cShift) + cShift;
 
         for (x = 0; x < cx; x++) {
-            if (bMaskBit(pjAnd, x)) {
-                pulDst[x] = CLEAR_PIXEL;
-            } else {
+            if (!bMaskBit(pjAnd, x)) {
                 pulDst[x] = bMaskBit(pjXor, x) ? OPAQUE_WHITE : OPAQUE_BLACK;
+            } else if (bMaskBit(pjXor, x)) {
+                pulDst[x] = OPAQUE_BLACK;
             }
         }
     }
+
+    if (cShift != 0) {
+        /* White outline: every still-transparent neighbour of an inverting pixel. */
+        for (y = 0; y < cy; y++) {
+            const BYTE *pjAnd = pjScan(psoMask, y);
+            const BYTE *pjXor = pjScan(psoMask, y + cy);
+
+            for (x = 0; x < cx; x++) {
+                if (!bMaskBit(pjAnd, x) || !bMaskBit(pjXor, x)) {
+                    continue;
+                }
+                for (dy = -1; dy <= 1; dy++) {
+                    ULONG *pulDst = pulCursorRow(ppdev, y + cShift + dy) + x + cShift;
+
+                    for (dx = -1; dx <= 1; dx++) {
+                        if (pulDst[dx] == CLEAR_PIXEL) {
+                            pulDst[dx] = OPAQUE_WHITE;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    *pcShift = cShift;
     return TRUE;
 }
 
@@ -179,8 +218,9 @@ ulStraightAlpha(
 
 /*
  * Colour pointer. With bAlpha the source is 32bpp BGRA with premultiplied
- * per-pixel alpha, converted to straight alpha. Otherwise each pixel is translated to the screen format
- * and made opaque, or transparent where the AND mask bit is set.
+ * per-pixel alpha, converted to straight alpha. Otherwise each pixel is
+ * translated to the screen format and made opaque, or transparent where the
+ * AND mask bit is set.
  */
 static BOOL
 bConvertColor(
@@ -244,24 +284,29 @@ bConvertColor(
 }
 
 #if DBG
-/* Draw the first few accepted shapes in the debug log. */
+/* Draw the first two accepted shapes, and the first outlined one, in the debug log. */
 static VOID
 vLogShape(
     PPDEV ppdev,
     LONG xHot,
     LONG yHot,
-    FLONG fl
+    FLONG fl,
+    BOOL bOutlined
     )
 {
     static ULONG cLogged;
+    static BOOL bOutlineLogged;
     char sz[VIOGPU_CURSOR_SIZE + 1];
     LONG x;
     LONG y;
 
-    if (cLogged >= 2) {
+    if (cLogged >= 2 && (!bOutlined || bOutlineLogged)) {
         return;
     }
     cLogged++;
+    if (bOutlined) {
+        bOutlineLogged = TRUE;
+    }
 
     LOG(("pointer shape %u: hot (%d,%d) fl %x\n", cLogged, xHot, yHot, fl));
     for (y = 0; y < 32; y++) {
@@ -298,6 +343,7 @@ DrvSetPointerShape(
     VIOGPU_CURSOR_SHAPE shape;
     ULONG cjReturned;
     BOOL bConverted;
+    LONG cShift = 0;
 
     UNREFERENCED_PARAMETER(prcl);
 
@@ -308,7 +354,7 @@ DrvSetPointerShape(
     if (psoColor != NULL) {
         bConverted = bConvertColor(ppdev, psoMask, psoColor, pxlo, (fl & SPS_ALPHA) != 0);
     } else if (psoMask != NULL) {
-        bConverted = bConvertMono(ppdev, psoMask);
+        bConverted = bConvertMono(ppdev, psoMask, &cShift);
     } else {
         /* No shape at all: the pointer is switched off. */
         vSendMove(ppdev, 0, 0, FALSE);
@@ -324,14 +370,14 @@ DrvSetPointerShape(
     }
 
 #if DBG
-    vLogShape(ppdev, xHot, yHot, fl);
+    vLogShape(ppdev, xHot + cShift, yHot + cShift, fl, cShift != 0);
 #endif
 
     shape.Pos.X = x;
     shape.Pos.Y = y;
     shape.Pos.Visible = (x != -1);
-    shape.HotX = xHot;
-    shape.HotY = yHot;
+    shape.HotX = xHot + cShift;
+    shape.HotY = yHot + cShift;
     if (EngDeviceIoControl(ppdev->hDriver, IOCTL_VIOGPU_SET_CURSOR, &shape, sizeof(shape),
                            NULL, 0, &cjReturned) != 0) {
         ppdev->bHwCursor = FALSE;

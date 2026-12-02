@@ -161,6 +161,48 @@ vDirtyClip(
     }
 }
 
+/*
+ * Bounds for the path calls: the path's own bounds, grown by cGrow pixels for
+ * the pen. A geometric (wide) pen is sized in world units and its joins can
+ * reach well past the path, so plineattrs with LA_GEOMETRIC falls back to the
+ * clip bounds; so does a path with no bounds.
+ */
+static VOID
+vDirtyPath(
+    PPDEV ppdev,
+    PATHOBJ *ppo,
+    CLIPOBJ *pco,
+    LINEATTRS *plineattrs
+    )
+{
+    RECTFX rcfx;
+    RECTL rcl;
+    LONG cGrow = 0;
+
+    if (plineattrs != NULL) {
+        if (plineattrs->fl & LA_GEOMETRIC) {
+            vDirtyClip(ppdev, pco);
+            return;
+        }
+        /* Cosmetic: one pixel wide, and the last pixel of a line is drawn. */
+        cGrow = 2;
+    }
+
+    PATHOBJ_vGetBounds(ppo, &rcfx);
+    if (rcfx.xLeft > rcfx.xRight || rcfx.yTop > rcfx.yBottom ||
+        (rcfx.xLeft | rcfx.yTop | rcfx.xRight | rcfx.yBottom) == 0) {
+        vDirtyClip(ppdev, pco);
+        return;
+    }
+
+    /* 28.4 fixed point: round the near edges down and the far edges up. */
+    rcl.left = (rcfx.xLeft >> 4) - cGrow;
+    rcl.top = (rcfx.yTop >> 4) - cGrow;
+    rcl.right = ((rcfx.xRight + 15) >> 4) + 1 + cGrow;
+    rcl.bottom = ((rcfx.yBottom + 15) >> 4) + 1 + cGrow;
+    vDirty(ppdev, &rcl, pco);
+}
+
 /* ---- Hooks -------------------------------------------------------------- */
 
 BOOL
@@ -383,7 +425,7 @@ DrvStrokePath(
 
     b = EngStrokePath(pso, ppo, pco, pxo, pbo, pptlBrushOrg, plineattrs, mix);
     if (b && ppdev != NULL) {
-        vDirtyClip(ppdev, pco);
+        vDirtyPath(ppdev, ppo, pco, plineattrs);
     }
     return b;
 }
@@ -404,7 +446,7 @@ DrvFillPath(
 
     b = EngFillPath(pso, ppo, pco, pbo, pptlBrushOrg, mix, flOptions);
     if (b && ppdev != NULL) {
-        vDirtyClip(ppdev, pco);
+        vDirtyPath(ppdev, ppo, pco, NULL);
     }
     return b;
 }
@@ -429,7 +471,7 @@ DrvStrokeAndFillPath(
     b = EngStrokeAndFillPath(pso, ppo, pco, pxo, pboStroke, plineattrs, pboFill,
                              pptlBrushOrg, mixFill, flOptions);
     if (b && ppdev != NULL) {
-        vDirtyClip(ppdev, pco);
+        vDirtyPath(ppdev, ppo, pco, plineattrs);
     }
     return b;
 }
