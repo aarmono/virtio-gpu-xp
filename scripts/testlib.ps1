@@ -1,0 +1,268 @@
+<#
+.SYNOPSIS
+    Helpers for driving the XP test guest without touching it by hand.
+
+.DESCRIPTION
+    Dot-source this file, then call the functions:
+
+        . .\scripts\testlib.ps1
+        Start-TestVm                 # throwaway boot: guest writes are discarded
+        Start-Sleep 120              # XP takes about two minutes to reach the desktop
+        Update-Driver                # reinstall the freshly built driver and reboot
+        Send-Text 'notepad'          # typed into whatever has focus
+        Save-Screenshot 'desktop'    # vm\test\desktop.png, from the virtio-gpu scanout
+        Get-DriverLog                # port 0xE9 output of the checked drivers
+        Stop-TestVm
+
+    The guest is the same disk image scripts\vm.ps1 uses. By default QEMU runs
+    with -snapshot, so nothing a test does is kept; pass -Persist to keep it.
+
+    QEMU is controlled through its monitor (keystrokes, screenshots) and QMP
+    (absolute mouse position). With -Display sdl there is a real window, which
+    Resize-TestVmWindow resizes to exercise host-driven resize.
+
+    Output goes to vm\test\, which git ignores:
+        debug.log   driver log (checked builds only)
+        trace.log   QEMU's virtio_gpu_update_cursor trace; written with a delay
+        qemu.err    QEMU's stderr
+        *.png       screenshots
+
+    Limits worth knowing:
+      - Screenshots do not include the hardware cursor.
+      - Timings assume pure emulation (TCG) and are generous, not exact.
+      - Send-Text knows US-layout keys for the characters listed in its map.
+#>
+
+$script:TestRoot = Split-Path $PSScriptRoot -Parent
+$script:TestDir = Join-Path $script:TestRoot 'vm\test'
+$script:TestQemuDir = 'C:\Program Files\qemu'
+$script:TestMonitorPort = 45454
+$script:TestQmpPort = 45455
+
+function Send-Hmp {
+    <# Send one or more commands to QEMU's human monitor; returns its output. #>
+    param([Parameter(Mandatory)][string[]]$Commands, [int]$DelayMs = 120)
+
+    try { $client = New-Object Net.Sockets.TcpClient('127.0.0.1', $script:TestMonitorPort) }
+    catch { return 'CONNECT FAILED' }
+    $stream = $client.GetStream()
+    Start-Sleep -Milliseconds 300
+    foreach ($command in $Commands) {
+        $bytes = [Text.Encoding]::ASCII.GetBytes("$command`n")
+        $stream.Write($bytes, 0, $bytes.Length)
+        Start-Sleep -Milliseconds $DelayMs
+    }
+    Start-Sleep -Milliseconds 800
+    $buffer = New-Object byte[] 65536
+    $output = ''
+    while ($stream.DataAvailable) {
+        $read = $stream.Read($buffer, 0, $buffer.Length)
+        $output += [Text.Encoding]::ASCII.GetString($buffer, 0, $read)
+    }
+    $client.Close()
+    $output
+}
+
+function Start-TestVm {
+    <#
+        Boot the guest with virtio-vga, the build output on a read-only USB
+        stick (drive E: in the guest), the debug log and the cursor trace.
+    #>
+    param(
+        [ValidateSet('none', 'sdl', 'gtk')][string]$Display = 'none',
+        [ValidateSet('chk', 'fre')][string]$Config = 'chk',
+        [switch]$Persist
+    )
+
+    $disk = Join-Path $script:TestRoot 'vm\xp.qcow2'
+    if (-not (Test-Path $disk)) { throw "No guest disk at $disk. Create and install it with scripts\vm.ps1." }
+    if (Get-Process qemu-system-i386 -ErrorAction SilentlyContinue) { throw 'QEMU is already running; Stop-TestVm first.' }
+
+    $share = Join-Path $script:TestDir 'share'
+    New-Item -ItemType Directory -Force $share | Out-Null
+    foreach ($file in 'miniport\viogpu.inf',
+                      "miniport\obj${Config}_wxp_x86\i386\viogpu.sys",
+                      "display\obj${Config}_wxp_x86\i386\viogpud.dll",
+                      "tools\drvinst\obj${Config}_wxp_x86\i386\drvinst.exe",
+                      "tools\viogpusvc\obj${Config}_wxp_x86\i386\viogpusvc.exe",
+                      "tools\ddtest\obj${Config}_wxp_x86\i386\ddtest.exe") {
+        $source = Join-Path $script:TestRoot $file
+        if (-not (Test-Path $source)) { throw "$file is missing. Run build.cmd $Config first." }
+        Copy-Item $source $share -Force
+    }
+    Remove-Item (Join-Path $script:TestDir 'debug.log'), (Join-Path $script:TestDir 'trace.log') -ErrorAction SilentlyContinue
+
+    $arguments = @(
+        '-machine pc -accel tcg -m 1024',
+        "-drive file=$disk,if=ide,index=0,media=disk",
+        '-usb -device usb-tablet -nic user,model=rtl8139 -rtc base=localtime',
+        '-vga none -device virtio-vga',
+        "-drive if=none,id=share,file=fat:$share,format=raw,readonly=on -device usb-storage,drive=share",
+        "-debugcon file:$script:TestDir\debug.log",
+        "-trace virtio_gpu_update_cursor -D $script:TestDir\trace.log",
+        "-display $Display",
+        "-monitor tcp:127.0.0.1:$script:TestMonitorPort,server,nowait",
+        "-qmp tcp:127.0.0.1:$script:TestQmpPort,server,nowait"
+    ) -join ' '
+    if (-not $Persist) { $arguments = "-snapshot $arguments" }
+
+    $style = if ($Display -eq 'none') { 'Hidden' } else { 'Normal' }
+    $process = Start-Process (Join-Path $script:TestQemuDir 'qemu-system-i386.exe') -ArgumentList $arguments `
+        -PassThru -WindowStyle $style -RedirectStandardError (Join-Path $script:TestDir 'qemu.err')
+    "QEMU started, pid $($process.Id)$(if (-not $Persist) { ' (guest writes are discarded)' })"
+}
+
+function Stop-TestVm {
+    <# Kill QEMU. With the default -snapshot boot nothing is lost. #>
+    Get-Process qemu-system-i386 -ErrorAction SilentlyContinue | Stop-Process -Force
+}
+
+function Send-Key {
+    <# Press keys by QEMU name, for example 'ret', 'esc', 'alt-c', 'meta_l-r' (Win+R). #>
+    param([Parameter(Mandatory)][string[]]$Keys)
+
+    Send-Hmp ($Keys | ForEach-Object { "sendkey $_" }) 400 | Out-Null
+}
+
+function Send-Text {
+    <# Type a string into the guest. #>
+    param([Parameter(Mandatory)][string]$Text)
+
+    $map = @{
+        ' ' = 'spc'; '\' = 'backslash'; ':' = 'shift-semicolon'; '.' = 'dot'; '-' = 'minus'
+        '_' = 'shift-minus'; '/' = 'slash'; ',' = 'comma'; '=' = 'equal'
+        '"' = 'shift-apostrophe'; '&' = 'shift-7'; '>' = 'shift-dot'
+    }
+    $commands = foreach ($character in $Text.ToCharArray()) {
+        $key = [string]$character
+        if ($map.ContainsKey($key)) { "sendkey $($map[$key])" }
+        elseif ($key -cmatch '[A-Z]') { "sendkey shift-$($key.ToLower())" }
+        else { "sendkey $key" }
+    }
+    Send-Hmp $commands | Out-Null
+}
+
+function Send-Mouse {
+    <# Move the guest pointer to a pixel position; pass the guest's current resolution. #>
+    param([Parameter(Mandatory)][int]$X, [Parameter(Mandatory)][int]$Y, [int]$ScreenWidth = 1280, [int]$ScreenHeight = 800)
+
+    $client = New-Object Net.Sockets.TcpClient('127.0.0.1', $script:TestQmpPort)
+    $stream = $client.GetStream()
+    $writer = New-Object IO.StreamWriter($stream)
+    $writer.AutoFlush = $true
+    $writer.NewLine = "`n"
+    Start-Sleep -Milliseconds 200
+    $writer.WriteLine('{"execute":"qmp_capabilities"}')
+    Start-Sleep -Milliseconds 150
+    $absoluteX = [int]($X * 32767 / $ScreenWidth)
+    $absoluteY = [int]($Y * 32767 / $ScreenHeight)
+    $writer.WriteLine('{"execute":"input-send-event","arguments":{"events":[' +
+        '{"type":"abs","data":{"axis":"x","value":' + $absoluteX + '}},' +
+        '{"type":"abs","data":{"axis":"y","value":' + $absoluteY + '}}]}}')
+    Start-Sleep -Milliseconds 300
+    $buffer = New-Object byte[] 8192
+    $reply = ''
+    while ($stream.DataAvailable) {
+        $read = $stream.Read($buffer, 0, $buffer.Length)
+        $reply += [Text.Encoding]::ASCII.GetString($buffer, 0, $read)
+    }
+    $client.Close()
+    if ($reply -match '"error"') { $reply }
+}
+
+function Save-Screenshot {
+    <# Save the guest screen as vm\test\<Name>.png and return the path. #>
+    param([Parameter(Mandatory)][string]$Name)
+
+    $path = Join-Path $script:TestDir "$Name.png"
+    Send-Hmp "screendump $($path -replace '\\', '/') -f png" | Out-Null
+    $path
+}
+
+function Get-DriverLog {
+    <# The checked drivers' log. -Brief drops the pointer-shape drawings and flush counters. #>
+    param([switch]$Brief)
+
+    $path = Join-Path $script:TestDir 'debug.log'
+    if (-not (Test-Path $path)) { return }
+    $lines = Get-Content $path
+    if ($Brief) { $lines = $lines | Where-Object { $_ -notmatch 'cap type|flush:|pointer shape|^viogpud: [.#O+]{32}$' } }
+    $lines
+}
+
+function Get-CursorTrace {
+    <# What QEMU saw on the cursor queue. The file is buffered, so recent lines can lag. #>
+    $path = Join-Path $script:TestDir 'trace.log'
+    if (Test-Path $path) { Get-Content $path }
+}
+
+function Resize-TestVmWindow {
+    <# Resize the QEMU window (needs -Display sdl or gtk); reports the resulting client area. #>
+    param([Parameter(Mandatory)][int]$Width, [Parameter(Mandatory)][int]$Height)
+
+    if (-not ('ViogpuTest.Window' -as [type])) {
+        Add-Type -Namespace ViogpuTest -Name Window -MemberDefinition @'
+[DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr after, int x, int y, int cx, int cy, uint flags);
+[DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr hWnd, out RECT rect);
+[StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
+'@
+    }
+    $process = Get-Process qemu-system-i386 -ErrorAction SilentlyContinue |
+        Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
+    if (-not $process) { throw 'No QEMU window. Start-TestVm -Display sdl.' }
+
+    # SWP_NOMOVE | SWP_NOZORDER
+    [void][ViogpuTest.Window]::SetWindowPos($process.MainWindowHandle, [IntPtr]::Zero, 0, 0, $Width, $Height, 0x0006)
+    $rect = New-Object ViogpuTest.Window+RECT
+    [void][ViogpuTest.Window]::GetClientRect($process.MainWindowHandle, [ref]$rect)
+    "client area $($rect.Right)x$($rect.Bottom)"
+}
+
+function Invoke-GuestRun {
+    <# Open Start > Run in the guest, type a command line and press Enter. #>
+    param([Parameter(Mandatory)][string]$CommandLine)
+
+    Send-Key 'meta_l-r'
+    Start-Sleep 3
+    Send-Text $CommandLine
+    Send-Key 'ret'
+}
+
+function Update-Driver {
+    <#
+        For a guest that already has the driver: reinstall it from E:, accept
+        the unsigned-driver prompt, and reboot. Call once the desktop is up;
+        returns about three and a half minutes later with the desktop up again.
+    #>
+    Invoke-GuestRun 'e:\drvinst.exe'
+    Start-Sleep 25
+    Send-Key 'alt-c'            # Continue Anyway
+    Start-Sleep 40
+    Send-Key 'ret'
+    Start-Sleep 2
+    Invoke-GuestRun 'shutdown -r -t 0'
+    Start-Sleep 150
+}
+
+function Install-Driver {
+    <#
+        For a guest on the stock VGA driver: XP's Found New Hardware wizard is
+        up and blocks the USB stick from mounting, so dismiss it first, then
+        install as Update-Driver does.
+    #>
+    Send-Key 'meta_l-r'         # give Alt+Tab something to switch away from
+    Start-Sleep 3
+    Send-Key 'alt-tab'
+    Start-Sleep 2
+    Send-Key 'esc'              # cancels the wizard; the Run box stays open
+    Start-Sleep 30
+    Send-Text 'e:\drvinst.exe'
+    Send-Key 'ret'
+    Start-Sleep 20
+    Send-Key 'alt-c'
+    Start-Sleep 30
+    Send-Key 'ret'
+    Start-Sleep 2
+    Invoke-GuestRun 'shutdown -r -t 0'
+    Start-Sleep 150
+}

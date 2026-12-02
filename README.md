@@ -1,0 +1,128 @@
+# virtio-gpu display driver for Windows XP
+
+An XPDM display driver that runs a 32-bit Windows XP guest on QEMU's `virtio-vga` device. XP draws with GDI's software routines into a RAM framebuffer; the driver tracks what changed and pushes it to the host over virtio-gpu.
+
+It is a hobby-grade driver that has only been run in one test guest. It is unsigned, and nobody has reviewed it for security.
+
+## What works
+
+- Desktop at 32bpp in any size from 640×480 to 1920×1200.
+- Dirty-rectangle updates, sent asynchronously and merged while one is in flight.
+- Hardware cursor for monochrome, colour and alpha shapes. Cursors that invert the screen (the text I-beam) fall back to a software cursor.
+- Host-driven resize: resize the QEMU window and the guest desktop follows.
+- DirectDraw with no acceleration, including direct access to the primary surface.
+
+Not supported: 3D, 8bpp and 16bpp modes, more than one monitor, XP x64.
+
+[DESIGN.md](DESIGN.md) has the design, a status table in section 1.1, and notes on what testing showed.
+
+## Components
+
+| Path | Builds | What it is |
+|---|---|---|
+| `miniport\` | `viogpu.sys` | Video miniport: virtio transport, queues, modes, flush, cursor |
+| `display\` | `viogpud.dll` | GDI display driver: surface, drawing hooks, pointer, DirectDraw |
+| `tools\viogpusvc\` | `viogpusvc.exe` | Resize helper, started at logon |
+| `tools\drvinst\` | `drvinst.exe` | Installs the driver in the guest without the hardware wizard |
+| `tools\ddtest\` | `ddtest.exe` | DirectDraw test: draws a striped block through a locked primary surface |
+| `inc\` | | Private IOCTLs shared by the drivers and the helper |
+| `scripts\` | | Guest management and test helpers |
+
+## Requirements
+
+- **Windows Driver Kit 7.1.0** (7600.16385.1), the last kit that targets XP. `build.cmd` expects it at `D:\WinDDK\7600.16385.1`; set `WDKROOT` if yours is elsewhere.
+- **QEMU for Windows.** Developed against 11.1.0 at `C:\Program Files\qemu`.
+- **A Windows XP SP3 32-bit install ISO** and licence.
+- The repository path must not contain spaces; the WDK's `build` tool does not cope with them.
+
+## Build
+
+```
+build.cmd chk
+```
+
+`chk` is the checked (debug) build and the default; `fre` is the free build. Output lands in `objchk_wxp_x86\i386\` or `objfre_wxp_x86\i386\` under each component.
+
+## Set up the guest
+
+```powershell
+.\scripts\vm.ps1 create
+.\scripts\vm.ps1 install -Iso D:\path\to\xp-sp3.iso
+```
+
+`install` boots the ISO with standard VGA; go through XP setup as usual. When setup reboots, do not press a key at "Press any key to boot from CD".
+
+Once XP is installed it is worth taking a snapshot to roll back to, with the VM shut down:
+
+```
+qemu-img snapshot -c clean-install vm\xp.qcow2
+```
+
+## Install the driver
+
+```powershell
+.\scripts\vm.ps1 run -Display virtio
+```
+
+This boots the guest on `virtio-vga` and puts the build output on a read-only USB stick. In the guest:
+
+1. Cancel the Found New Hardware wizard. Until you do, XP will not mount the USB stick.
+2. Wait for drive `E:` to appear, then run `E:\drvinst.exe`.
+3. Choose **Continue Anyway** at the unsigned-driver prompt.
+4. Restart the guest.
+
+To update an installed driver after a rebuild, start the guest again (the stick is refreshed at each start), run `E:\drvinst.exe` and restart the guest.
+
+If the driver fails to start, XP falls back to its VGA driver, so the guest stays usable.
+
+## Debugging
+
+**Debug log.** Checked builds of both drivers write a log to I/O port `0xE9`, which QEMU saves to `vm\debug.log`. It shows device bring-up, mode sets, resets, flush counts and the first pointer shapes. No kernel debugger is needed. Lines start with `viogpu:` (miniport) or `viogpud:` (display driver).
+
+**Kernel debugger.** Add `/debug /debugport=com1 /baudrate=115200` to the guest's `boot.ini`, then:
+
+```powershell
+.\scripts\vm.ps1 run -Display virtio -KernelDebug
+.\scripts\vm.ps1 debug      # in a second terminal
+```
+
+With `-KernelDebug` QEMU does not start the guest until the debugger connects. This path was scripted but has not been used so far.
+
+## Testing
+
+`scripts\testlib.ps1` drives the guest without a person at the keyboard: it boots QEMU headless, types and moves the mouse through QEMU's monitor, takes screenshots of the virtio-gpu scanout, and collects the driver log and QEMU's cursor trace. Boots are throwaway by default, so tests do not change the guest disk.
+
+```powershell
+. .\scripts\testlib.ps1
+Start-TestVm
+Start-Sleep 120                         # XP needs about two minutes to reach the desktop
+Update-Driver                           # install the current build and reboot
+Invoke-GuestRun 'cmd /k e:\ddtest.exe'  # DirectDraw: a striped block should appear
+Start-Sleep 10
+Save-Screenshot 'ddtest'                # vm\test\ddtest.png
+Get-DriverLog -Brief
+Stop-TestVm
+```
+
+For host resize, use a real window:
+
+```powershell
+Start-TestVm -Display sdl
+# ... wait for the desktop, Update-Driver ...
+Resize-TestVmWindow 1300 760
+Get-DriverLog -Brief | Select-Object -Last 5
+```
+
+`Update-Driver` expects a guest that already has the driver; use `Install-Driver` for one still on stock VGA. The comment at the top of the script lists the helpers and their limits. The main one: screenshots do not include the hardware cursor, so cursor tests rely on `Get-CursorTrace`.
+
+## Known gaps
+
+- Never exercised: full-screen text mode, standby and hibernate, the bugcheck screen, DirectDraw full-screen exclusive mode.
+- The miniport merges flush requests that arrive while one is in flight, but no test has yet produced a burst fast enough to make it happen.
+- `DrvResetPDEV` is not implemented. The miniport replays the cursor after a mode change, which may make it unnecessary.
+- The cursor queue's wire format and `UPDATE_CURSOR`'s snapshot behaviour were written from memory of QEMU and Linux, not checked against source.
+- Seen once and not reproduced: after a resolution change the hardware cursor vanished until the next cursor-shape change. The guest was not hiding it, so QEMU's window is the suspect.
+
+## Licence
+
+No licence has been chosen yet.
