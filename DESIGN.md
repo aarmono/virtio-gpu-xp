@@ -24,7 +24,8 @@ Tested in an XP SP3 guest under QEMU 11.1 (TCG), driven headless by keystrokes a
 | Reset and power (section 5.7) | Shutdown reset seen; full-screen text and resume not exercised |
 | Mode change at run time | Not exercised |
 | Host resize, `DrvEscape`, `viogpusvc.exe` (section 5.6) | Working: the guest follows an SDL window through standard and arbitrary sizes |
-| DirectDraw stub, video-memory sharing, `DrvResetPDEV` | Not started |
+| DirectDraw stub and video-memory sharing (sections 7, 9.5) | Working for a windowed application locking the primary; full-screen exclusive mode untested |
+| `DrvResetPDEV` | Not started |
 
 ## 2. Components
 
@@ -198,7 +199,7 @@ Deferring the work to the poll keeps `GET_DISPLAY_INFO` out of the DPC, at the c
 | `IOCTL_VIDEO_MAP_VIDEO_MEMORY`, `IOCTL_VIDEO_UNMAP_VIDEO_MEMORY` | Return the framebuffer's kernel address (section 7) |
 | `IOCTL_VIDEO_RESET_DEVICE` | Sequence 5.7 |
 | `IOCTL_VIDEO_GET_CHILD_STATE` | The monitor child is always active |
-| `IOCTL_VIDEO_SHARE_VIDEO_MEMORY`, `IOCTL_VIDEO_UNSHARE_VIDEO_MEMORY` | User-mode mapping for DirectDraw (not implemented) |
+| `IOCTL_VIDEO_SHARE_VIDEO_MEMORY`, `IOCTL_VIDEO_UNSHARE_VIDEO_MEMORY` | Map the framebuffer into the calling process for DirectDraw, and unmap it (section 7) |
 
 ### 6.3 Private IOCTLs
 
@@ -219,7 +220,8 @@ The miniport allocates the framebuffer once at start, as nonpaged memory sized f
 - It first asks for contiguous memory and falls back to nonpaged pool. Either way the entry list is built page by page, merging adjacent physical pages, so a contiguous block yields one entry. QEMU caps `nr_entries` at 16384. The entry array (2,250 entries at worst) lives in the contiguous ring-and-buffer block.
 - **Observed:** in the test guest `VideoPortAllocateContiguousMemory` fails for the 9.2 MB request even at boot, so the pool path is the one that runs. The pool allocation has come back as a single physical run every time so far.
 - Changing mode re-creates the host resource (5.2) but reuses the same memory.
-- DirectDraw needs the framebuffer mapped into the calling process. That requires an MDL and a user-mode mapping, which videoprt does not offer for RAM; the miniport will have to import from `ntoskrnl.exe` directly.
+- DirectDraw needs the framebuffer mapped into the calling process. videoprt does not offer that for RAM, so the miniport imports from `ntoskrnl.exe`: it builds one MDL for the framebuffer at start (`IoAllocateMdl`, `MmBuildMdlForNonPagedPool`) and maps it per request with `MmMapLockedPagesSpecifyCache` for user mode, inside `__try` because that call raises an exception on failure. `HwStartIO` runs on the caller's thread, so the mapping lands in the current process; a request naming any other process is refused.
+- These IOCTLs are buffered, so the input and output structures occupy the same memory. The handler copies the input fields before writing any output.
 
 **Confirmed:** win32k accepts a surface whose bits live in system space outside session space. Both `framebuf.dll` and `viogpud.dll` draw into this framebuffer.
 
@@ -254,7 +256,7 @@ Steps 3 and 4 run under one spin lock, using preallocated request and response b
 | `DrvResetPDEV` | Not implemented. Carries cursor state across a mode change |
 | `DrvSetPointerShape`, `DrvMovePointer` | Section 9.4 |
 | `DrvEscape` | `VIOGPU_ESCAPE_GET_PREFERRED_MODE` for the resize helper, and `QUERYESCSUPPORT` for it |
-| `DrvGetDirectDrawInfo`, `DrvEnableDirectDraw`, `DrvDisableDirectDraw` | Not implemented |
+| `DrvGetDirectDrawInfo`, `DrvEnableDirectDraw`, `DrvDisableDirectDraw` | Section 9.5 |
 
 `DrvSetPalette` and `DrvDitherColor` are not needed at 32bpp.
 
@@ -309,6 +311,20 @@ Clear the unused part of the 64×64 buffer to transparent on every shape change.
 `GCAPS_ASYNCMOVE` lets GDI call `DrvMovePointer` without waiting for drawing to finish. It is worth enabling once the move path is known to touch only the cursor queue and its own lock. It is not enabled yet.
 
 **Observed:** XP's default arrow arrives first as a monochrome shape and then as a 32bpp alpha shape with a drop shadow (hot spot 13,13); both are accepted. The I-beam uses inversion and is declined, so it is a software cursor drawn through the hooks, and the hardware cursor is hidden while it is up. Colour shapes are translated from 1, 4, 8, 16, 24 or 32 bpp.
+
+### 9.5 DirectDraw
+
+The driver reports no hardware capabilities, no off-screen heaps and no FourCC formats, so DirectDraw emulates every operation. It provides three callbacks:
+
+| Callback | Purpose |
+|---|---|
+| `DdMapMemory` | Maps the framebuffer into the application's process with `IOCTL_VIDEO_SHARE_VIDEO_MEMORY`, and unmaps it. The primary is at offset 0 of the mapping (`vmiData.fpPrimary` 0, `pvPrimary` the kernel address) |
+| `DdLock` | For a write lock on the primary, merges the locked rectangle (or the whole screen) into a per-PDEV lock rectangle. Returns not-handled so DirectDraw computes the pointer |
+| `DdUnlock` | Sends the lock rectangle to the miniport as in section 8. Returns not-handled |
+
+The lock tracking is what makes this correct: an application writing through the mapping bypasses the drawing hooks, so without it nothing would be flushed.
+
+**Observed:** `tools/ddtest` locks a 320×200 area of the primary, fills it with stripes and unlocks; the stripes appear in the host's scanout, and repeated runs map and unmap cleanly.
 
 ## 10. Locking and context
 

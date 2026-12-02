@@ -1,7 +1,7 @@
 /*
  * Driver, PDEV, mode and surface management. DESIGN.md sections 9.1 and 9.2.
  *
- * Not here yet: DrvResetPDEV, DirectDraw.
+ * Not here yet: DrvResetPDEV.
  */
 
 #include "driver.h"
@@ -15,6 +15,9 @@ static const DRVFN gadrvfn[] = {
     { INDEX_DrvAssertMode,          (PFN)DrvAssertMode          },
     { INDEX_DrvGetModes,            (PFN)DrvGetModes            },
     { INDEX_DrvEscape,              (PFN)DrvEscape              },
+    { INDEX_DrvGetDirectDrawInfo,   (PFN)DrvGetDirectDrawInfo   },
+    { INDEX_DrvEnableDirectDraw,    (PFN)DrvEnableDirectDraw    },
+    { INDEX_DrvDisableDirectDraw,   (PFN)DrvDisableDirectDraw   },
     { INDEX_DrvSetPointerShape,     (PFN)DrvSetPointerShape     },
     { INDEX_DrvMovePointer,         (PFN)DrvMovePointer         },
     { INDEX_DrvBitBlt,              (PFN)DrvBitBlt              },

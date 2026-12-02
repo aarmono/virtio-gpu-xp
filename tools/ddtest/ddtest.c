@@ -1,0 +1,121 @@
+/*
+ * ddtest.exe - exercise the DirectDraw path of the virtio-gpu XP driver.
+ *
+ * Locks the primary surface and writes a striped block straight into it, the
+ * way a DirectDraw application would, then reports what happened. If the
+ * block shows on the host, the framebuffer mapping and the lock/unlock flush
+ * both work. Run inside the guest; results also go to C:\ddtest.log.
+ */
+
+#define INITGUID
+#include <windows.h>
+#include <stdio.h>
+#include <ddraw.h>
+
+static FILE *g_log;
+
+static void
+Report(
+    const char *format,
+    ...
+    )
+{
+    va_list args;
+
+    va_start(args, format);
+    vprintf(format, args);
+    va_end(args);
+    if (g_log != NULL) {
+        va_start(args, format);
+        vfprintf(g_log, format, args);
+        va_end(args);
+        fflush(g_log);
+    }
+}
+
+int __cdecl
+main(
+    void
+    )
+{
+    LPDIRECTDRAW7 dd = NULL;
+    LPDIRECTDRAWSURFACE7 primary = NULL;
+    DDSURFACEDESC2 desc;
+    DDCAPS halCaps;
+    DDCAPS helCaps;
+    RECT block = { 100, 100, 420, 300 };
+    HRESULT hr;
+    int x;
+    int y;
+
+    g_log = fopen("C:\\ddtest.log", "w");
+
+    hr = DirectDrawCreateEx(NULL, (void **)&dd, &IID_IDirectDraw7, NULL);
+    if (FAILED(hr)) {
+        Report("DirectDrawCreateEx failed: 0x%08lx\n", hr);
+        return 1;
+    }
+
+    ZeroMemory(&halCaps, sizeof(halCaps));
+    halCaps.dwSize = sizeof(halCaps);
+    ZeroMemory(&helCaps, sizeof(helCaps));
+    helCaps.dwSize = sizeof(helCaps);
+    hr = IDirectDraw7_GetCaps(dd, &halCaps, &helCaps);
+    Report("GetCaps: 0x%08lx, driver caps 0x%08lx%s, video memory %lu\n", hr, halCaps.dwCaps,
+           (halCaps.dwCaps & DDCAPS_NOHARDWARE) ? " (NOHARDWARE)" : "", halCaps.dwVidMemTotal);
+
+    hr = IDirectDraw7_SetCooperativeLevel(dd, NULL, DDSCL_NORMAL);
+    if (FAILED(hr)) {
+        Report("SetCooperativeLevel failed: 0x%08lx\n", hr);
+        return 1;
+    }
+
+    ZeroMemory(&desc, sizeof(desc));
+    desc.dwSize = sizeof(desc);
+    desc.dwFlags = DDSD_CAPS;
+    desc.ddsCaps.dwCaps = DDSCAPS_PRIMARYSURFACE;
+    hr = IDirectDraw7_CreateSurface(dd, &desc, &primary, NULL);
+    if (FAILED(hr)) {
+        Report("CreateSurface(primary) failed: 0x%08lx\n", hr);
+        return 1;
+    }
+
+    ZeroMemory(&desc, sizeof(desc));
+    desc.dwSize = sizeof(desc);
+    hr = IDirectDrawSurface7_Lock(primary, &block, &desc, DDLOCK_WAIT | DDLOCK_SURFACEMEMORYPTR, NULL);
+    if (FAILED(hr)) {
+        Report("Lock failed: 0x%08lx\n", hr);
+        return 1;
+    }
+    Report("Lock: surface %lux%lu, %lu bpp, pitch %ld, pointer %p, caps 0x%08lx\n",
+           desc.dwWidth, desc.dwHeight, desc.ddpfPixelFormat.dwRGBBitCount, desc.lPitch,
+           desc.lpSurface, desc.ddsCaps.dwCaps);
+
+    if (desc.ddpfPixelFormat.dwRGBBitCount == 32) {
+        /* Red, green and blue stripes 20 pixels wide. */
+        for (y = 0; y < block.bottom - block.top; y++) {
+            DWORD *row = (DWORD *)((BYTE *)desc.lpSurface + y * desc.lPitch);
+
+            for (x = 0; x < block.right - block.left; x++) {
+                switch ((x / 20) % 3) {
+                case 0:  row[x] = 0x00FF0000; break;
+                case 1:  row[x] = 0x0000FF00; break;
+                default: row[x] = 0x000000FF; break;
+                }
+            }
+        }
+    }
+
+    hr = IDirectDrawSurface7_Unlock(primary, &block);
+    Report("Unlock: 0x%08lx\n", hr);
+
+    Report("done; the striped block stays until something repaints it\n");
+    Sleep(4000);
+
+    IDirectDrawSurface7_Release(primary);
+    IDirectDraw7_Release(dd);
+    if (g_log != NULL) {
+        fclose(g_log);
+    }
+    return 0;
+}

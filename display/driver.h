@@ -34,6 +34,10 @@ typedef struct _PDEV {
     PBYTE pjCursor;             /* miniport's 64x64 BGRA cursor buffer, or NULL */
     BOOL bHwCursor;             /* the current pointer shape is on the host */
 
+    /* Area of the primary that DirectDraw applications have locked for writing. */
+    BOOL bDdLocked;
+    RECTL rclDdLock;
+
     /* Bounds gathered within one drawing call; guarded by GDI's device lock. */
     BOOL bDirty;
     RECTL rclDirty;
@@ -50,6 +54,7 @@ BOOL bSetMode(PPDEV ppdev);
 
 VOID vDirtyAll(PPDEV ppdev);
 VOID vFlush(PPDEV ppdev);
+VOID vFlushRect(PPDEV ppdev, const RECTL *prcl);
 
 /* debug.c */
 #if DBG

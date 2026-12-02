@@ -19,7 +19,8 @@
  * display driver, acknowledges the event, re-reads the display info and adds
  * the new size to the mode list.
  *
- * Not here yet: DirectDraw sharing.
+ * DirectDraw (DESIGN.md section 7): IOCTL_VIDEO_SHARE_VIDEO_MEMORY maps the
+ * framebuffer into the calling process through an MDL.
  */
 
 #include "dderror.h"
@@ -34,6 +35,27 @@
 
 /* videoprt has no call that returns a physical address for RAM. */
 __declspec(dllimport) PHYSICAL_ADDRESS __stdcall MmGetPhysicalAddress(PVOID BaseAddress);
+
+/*
+ * Nor one that maps RAM into a process, which DirectDraw needs for the
+ * framebuffer (DESIGN.md section 7). An MDL is opaque here; the header that
+ * defines it cannot be mixed with miniport.h.
+ */
+__declspec(dllimport) PVOID __stdcall IoAllocateMdl(PVOID VirtualAddress, ULONG Length,
+                                                    BOOLEAN SecondaryBuffer, BOOLEAN ChargeQuota,
+                                                    PVOID Irp);
+__declspec(dllimport) VOID __stdcall MmBuildMdlForNonPagedPool(PVOID Mdl);
+__declspec(dllimport) PVOID __stdcall MmMapLockedPagesSpecifyCache(PVOID Mdl, CCHAR AccessMode,
+                                                                   ULONG CacheType,
+                                                                   PVOID BaseAddress,
+                                                                   ULONG BugCheckOnFailure,
+                                                                   ULONG Priority);
+__declspec(dllimport) VOID __stdcall MmUnmapLockedPages(PVOID BaseAddress, PVOID Mdl);
+
+#define VIOGPU_USER_MODE            1       /* KPROCESSOR_MODE UserMode */
+#define VIOGPU_MM_CACHED            1       /* MEMORY_CACHING_TYPE MmCached */
+#define VIOGPU_NORMAL_PAGE_PRIORITY 16      /* MM_PAGE_PRIORITY NormalPagePriority */
+#define VIOGPU_CURRENT_PROCESS      ((HANDLE)(LONG_PTR)-1)
 
 #define VIOGPU_PAGE_SIZE        4096
 #define VIOGPU_QUEUE_SIZE       64          /* ring fits one page at this size */
@@ -163,6 +185,7 @@ typedef struct _VIOGPU_DEVICE_EXTENSION {
     ULONG CursorHotY;
 
     PUCHAR FrameBuffer;
+    PVOID FrameBufferMdl;       /* for user-mode mappings; NULL if it could not be built */
     VIRTIO_GPU_MEM_ENTRY *Entries;  /* physical runs backing FrameBuffer */
     ULONGLONG EntriesPa;
     ULONG NumEntries;
@@ -1541,6 +1564,10 @@ ViogpuFindAdapter(
     ext->CursorBufferPa = ext->DmaPa + VIOGPU_CURSOR_OFFSET;
     VideoPortZeroMemory(ext->CursorBuffer, VIOGPU_CURSOR_BYTES);
     ext->CurrentMode = VIOGPU_NO_MODE;
+    ext->FrameBufferMdl = IoAllocateMdl(ext->FrameBuffer, VIOGPU_FB_BYTES, FALSE, FALSE, NULL);
+    if (ext->FrameBufferMdl != NULL) {
+        MmBuildMdlForNonPagedPool(ext->FrameBufferMdl);
+    }
     ext->Entries = (VIRTIO_GPU_MEM_ENTRY *)(ext->Dma + VIOGPU_ENTRY_OFFSET);
     ext->EntriesPa = ext->DmaPa + VIOGPU_ENTRY_OFFSET;
     ViogpuBuildBacking(ext);
@@ -1884,6 +1911,76 @@ ViogpuStartIO(
     case IOCTL_VIDEO_UNMAP_VIDEO_MEMORY:
         status = NO_ERROR;
         break;
+
+    case IOCTL_VIDEO_SHARE_VIDEO_MEMORY: {
+        PVIDEO_SHARE_MEMORY in = RequestPacket->InputBuffer;
+        PVIDEO_SHARE_MEMORY_INFORMATION out = RequestPacket->OutputBuffer;
+        PVOID address = NULL;
+        ULONG viewOffset;
+        ULONG viewSize;
+
+        if (RequestPacket->InputBufferLength < sizeof(*in) ||
+            RequestPacket->OutputBufferLength < sizeof(*out)) {
+            status = ERROR_INSUFFICIENT_BUFFER;
+            break;
+        }
+
+        /* The IOCTL is buffered: *in and *out are the same memory. */
+        viewOffset = in->ViewOffset;
+        viewSize = in->ViewSize;
+        /*
+         * HwStartIO runs on the caller's thread, so the mapping goes into the
+         * current process; that is the only process this can serve.
+         */
+        if (ext->FrameBufferMdl == NULL || in->ProcessHandle != VIOGPU_CURRENT_PROCESS ||
+            viewOffset > VIOGPU_FB_BYTES || viewSize > VIOGPU_FB_BYTES - viewOffset) {
+            ViogpuLog(("share video memory refused: process %p offset %u size %u\n",
+                       in->ProcessHandle, viewOffset, viewSize));
+            status = ERROR_INVALID_PARAMETER;
+            break;
+        }
+
+        /* A user-mode mapping raises an exception on failure, not NULL. */
+        __try {
+            address = MmMapLockedPagesSpecifyCache(ext->FrameBufferMdl, VIOGPU_USER_MODE,
+                                                   VIOGPU_MM_CACHED, NULL, FALSE,
+                                                   VIOGPU_NORMAL_PAGE_PRIORITY);
+        } __except (1) {
+            address = NULL;
+        }
+        if (address == NULL) {
+            ViogpuLog(("share video memory: mapping failed\n"));
+            status = ERROR_NOT_ENOUGH_MEMORY;
+            break;
+        }
+
+        /* The whole framebuffer is mapped; the view starts ViewOffset into it. */
+        out->SharedViewOffset = viewOffset;
+        out->SharedViewSize = viewSize;
+        out->VirtualAddress = (PUCHAR)address + viewOffset;
+        information = sizeof(*out);
+        status = NO_ERROR;
+        ViogpuLog(("share video memory: mapped at %p\n", address));
+        break;
+    }
+
+    case IOCTL_VIDEO_UNSHARE_VIDEO_MEMORY: {
+        PVIDEO_SHARE_MEMORY in = RequestPacket->InputBuffer;
+
+        if (RequestPacket->InputBufferLength < sizeof(*in)) {
+            status = ERROR_INSUFFICIENT_BUFFER;
+            break;
+        }
+        if (ext->FrameBufferMdl == NULL || in->ProcessHandle != VIOGPU_CURRENT_PROCESS ||
+            in->RequestedVirtualAddress == NULL) {
+            status = ERROR_INVALID_PARAMETER;
+            break;
+        }
+        /* The display driver hands back the base address it was given. */
+        MmUnmapLockedPages(in->RequestedVirtualAddress, ext->FrameBufferMdl);
+        status = NO_ERROR;
+        break;
+    }
 
     case IOCTL_VIDEO_RESET_DEVICE:
         ViogpuLog(("reset device\n"));

@@ -124,6 +124,17 @@ vDirty(
     vFlush(ppdev);
 }
 
+/* Send one rectangle that was written outside the drawing hooks. */
+VOID
+vFlushRect(
+    PPDEV ppdev,
+    const RECTL *prcl
+    )
+{
+    vAccumulate(ppdev, prcl, NULL);
+    vFlush(ppdev);
+}
+
 VOID
 vDirtyAll(
     PPDEV ppdev
