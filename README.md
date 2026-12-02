@@ -24,7 +24,7 @@ Not supported: 3D, 8bpp and 16bpp modes, more than one monitor, XP x64.
 | `display\` | `viogpud.dll` | GDI display driver: surface, drawing hooks, pointer, DirectDraw |
 | `tools\viogpusvc\` | `viogpusvc.exe` | Resize helper, started at logon |
 | `tools\drvinst\` | `drvinst.exe` | Installs the driver in the guest without the hardware wizard |
-| `tools\ddtest\` | `ddtest.exe` | DirectDraw test: draws a striped block through a locked primary surface |
+| `tools\ddtest\` | `ddtest.exe` | DirectDraw test: draws a striped block through a locked primary surface; `ddtest burst` hammers lock and unlock |
 | `inc\` | | Private IOCTLs shared by the drivers and the helper |
 | `scripts\` | | Guest management and test helpers |
 
@@ -117,8 +117,9 @@ Get-DriverLog -Brief | Select-Object -Last 5
 
 ## Known gaps
 
-- Never exercised: full-screen text mode, standby and hibernate, the bugcheck screen, DirectDraw full-screen exclusive mode.
-- The miniport merges flush requests that arrive while one is in flight, but no test has yet produced a burst fast enough to make it happen.
+- Never exercised: standby and hibernate, the bugcheck screen.
+- DirectDraw applications that need 16-bit colour do not run, which includes `dxdiag`'s full-screen DirectDraw test and many older full-screen games. The driver offers 32bpp modes only; `dxdiag`'s windowed tests pass.
+- The miniport merges flush requests that arrive while one is in flight, but under emulation the host is nearly always faster than the guest: one merge in about 40,000 flushes. That path has had very little exercise.
 - `DrvResetPDEV` is not implemented. The miniport replays the cursor after a mode change, which may make it unnecessary.
 - The cursor queue's wire format and `UPDATE_CURSOR`'s snapshot behaviour were written from memory of QEMU and Linux, not checked against source.
 - Seen once and not reproduced: after a resolution change the hardware cursor vanished until the next cursor-shape change. The guest was not hiding it, so QEMU's window is the suspect.

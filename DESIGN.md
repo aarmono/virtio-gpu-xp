@@ -19,12 +19,12 @@ Tested in an XP SP3 guest under QEMU 11.1 (TCG), driven headless by keystrokes a
 | Area | State |
 |---|---|
 | Transport, bring-up, mode list, mode set (sections 3, 5.1, 5.2) | Working |
-| Drawing hooks and flush (sections 5.3, 8, 9.3) | Working; coalescing under load not yet observed |
+| Drawing hooks and flush (sections 5.3, 8, 9.3) | Working; coalescing seen once in about 40,000 flushes (section 8) |
 | Hardware cursor (sections 5.4, 5.5, 9.4) | Working as far as the host trace shows; on-screen appearance not checked |
-| Reset and power (section 5.7) | Shutdown reset seen; full-screen text and resume not exercised |
+| Reset and power (section 5.7) | Full-screen text and back works, as does the reset at shutdown; standby, hibernate and the bugcheck screen not exercised |
 | Mode change at run time | Not exercised |
 | Host resize, `DrvEscape`, `viogpusvc.exe` (section 5.6) | Working: the guest follows an SDL window through standard and arbitrary sizes |
-| DirectDraw stub and video-memory sharing (sections 7, 9.5) | Working for a windowed application locking the primary; full-screen exclusive mode untested |
+| DirectDraw stub and video-memory sharing (sections 7, 9.5) | Working windowed, including `dxdiag`'s windowed tests. `dxdiag`'s full-screen test cannot run: it needs 16-bit colour, which is out of scope |
 | `DrvResetPDEV` | Not started |
 
 ## 2. Components
@@ -179,7 +179,7 @@ Deferring the work to the poll keeps `GET_DISPLAY_INFO` out of the DPC, at the c
 
 ### 5.7 Reset, text mode and power
 
-- **`HwResetHw` (bugcheck, shutdown) and `IOCTL_VIDEO_RESET_DEVICE` (full-screen text):** write status `0`. A virtio reset should return `virtio-vga` to VGA mode. **Verify.** No allocation, no waiting, no interrupts in `HwResetHw`.
+- **`HwResetHw` (bugcheck, shutdown) and `IOCTL_VIDEO_RESET_DEVICE` (full-screen text):** write status `0`. A virtio reset returns `virtio-vga` to VGA mode: confirmed for full-screen text, where a console switched with Alt+Enter shows VGA text and switching back restores the desktop and the cursor. The bugcheck path is still to verify. No allocation, no waiting, no interrupts in `HwResetHw`.
 - **`DrvAssertMode(TRUE)` after a reset:** the display driver only asks for the mode again. The miniport replays 5.1 steps 2–6, then 5.2, then the cursor setup and the last shape, which it still holds in the cursor buffer.
 - **`HwSetPowerState`:** treat every state except on and hibernate as a reset. Nothing is done on D0; the next mode set replays the sequence.
 
@@ -240,7 +240,7 @@ Steps 3 and 4 run under one spin lock, using preallocated request and response b
 
 **Rejected: display-side throttle plus GDI's sync timer.** An earlier version of this section had the display driver hold back rectangles drawn within 8 ms of its last flush and rely on `DrvSynchronizeSurface` with `DSS_TIMER_EVENT` (`GCAPS2_SYNCTIMER`) to send them. Measured in the XP SP3 test guest under QEMU TCG, that timer fired 64 times in 4,781 ms, about 75 ms apart, so a held-back rectangle could wait that long. Two details from that experiment, in case the sync path is ever wanted again: GDI only calls `DrvSynchronizeSurface` if `HOOK_SYNCHRONIZE` is among the surface's hook flags, and it also calls it with `fl` 0 before touching the surface directly.
 
-**Not yet observed:** the merge in step 3 under real load. In keystroke-driven tests the host answered every flush before the next request arrived, so requests and submissions were equal.
+**Merging is rare in practice.** Under QEMU TCG the host answers a flush before the guest's next drawing call arrives. Scrolling a console for 45 seconds produced about 19,000 requests and the same number of submissions. `ddtest burst` (3,000 full-screen lock and unlock cycles, about seven flushes each) produced one merged request in about 20,700. So the merge path has run, without error, but only once; a faster guest (hardware virtualization) would hit it more often.
 
 ## 9. Display driver
 
@@ -341,7 +341,7 @@ One spin lock covers both virtqueues, the request buffers and the flush and curs
 
 1. ~~`GCAPS2_SYNCTIMER` period on XP SP3 (section 8).~~ Answered: about 75 ms in the test guest, so the sync timer is not used.
 2. ~~Whether a system-space framebuffer is acceptable to win32k, and the correct surface-creation pattern (sections 7 and 9.2).~~ Answered: yes, with the `iType` caveat in 9.2.
-3. Whether a virtio reset reliably returns `virtio-vga` to VGA mode, including for full-screen DOS sessions (section 5.7). Partly answered: the guest reboots cleanly through the reset on shutdown; full-screen text is untested.
+3. ~~Whether a virtio reset reliably returns `virtio-vga` to VGA mode, including for full-screen DOS sessions (section 5.7).~~ Answered for full-screen text: yes. The bugcheck screen is still unchecked.
 4. Cursor alpha premultiplication and whether `UPDATE_CURSOR` snapshots the resource (sections 5.4 and 9.4). Still open: the cursor has only been checked through QEMU's trace, not on screen.
 5. ~~BAR layout of `virtio-vga` and whether any videoprt access-range claim conflicts with the VGA resources that `vga.sys` or `vgapnp.sys` already hold.~~ Answered: layout in section 3; claiming the PCI resources with `VgaCompatible` 0 in the INF coexists with the VGA side, and XP falls back to VGA if the miniport fails to start.
 6. ~~Which older `kvm-guest-drivers-windows` tag has the modern-transport `VirtIO` library still building with WDK 7.1.~~ Moot: the transport was written directly (section 3).

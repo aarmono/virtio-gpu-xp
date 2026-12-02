@@ -5,6 +5,11 @@
  * way a DirectDraw application would, then reports what happened. If the
  * block shows on the host, the framebuffer mapping and the lock/unlock flush
  * both work. Run inside the guest; results also go to C:\ddtest.log.
+ *
+ * "ddtest burst" instead locks and unlocks the whole primary a few thousand
+ * times as fast as it can. Each unlock asks for a full-screen flush, which is
+ * the quickest way to make requests arrive while one is still in flight; the
+ * miniport's flush counters in the debug log then show requests above submits.
  */
 
 #define INITGUID
@@ -33,11 +38,17 @@ Report(
     }
 }
 
+#define BURST_CYCLES 3000
+
 int __cdecl
 main(
-    void
+    int argc,
+    char **argv
     )
 {
+    BOOL burst = argc > 1 && lstrcmpiA(argv[1], "burst") == 0;
+    DWORD started;
+    int cycle;
     LPDIRECTDRAW7 dd = NULL;
     LPDIRECTDRAWSURFACE7 primary = NULL;
     DDSURFACEDESC2 desc;
@@ -78,6 +89,28 @@ main(
     if (FAILED(hr)) {
         Report("CreateSurface(primary) failed: 0x%08lx\n", hr);
         return 1;
+    }
+
+    if (burst) {
+        started = GetTickCount();
+        for (cycle = 0; cycle < BURST_CYCLES; cycle++) {
+            ZeroMemory(&desc, sizeof(desc));
+            desc.dwSize = sizeof(desc);
+            hr = IDirectDrawSurface7_Lock(primary, NULL, &desc, DDLOCK_WAIT | DDLOCK_SURFACEMEMORYPTR, NULL);
+            if (FAILED(hr)) {
+                Report("burst: Lock %d failed: 0x%08lx\n", cycle, hr);
+                return 1;
+            }
+            IDirectDrawSurface7_Unlock(primary, NULL);
+        }
+        Report("burst: %d full-screen lock/unlock cycles in %lu ms\n",
+               BURST_CYCLES, GetTickCount() - started);
+        IDirectDrawSurface7_Release(primary);
+        IDirectDraw7_Release(dd);
+        if (g_log != NULL) {
+            fclose(g_log);
+        }
+        return 0;
     }
 
     ZeroMemory(&desc, sizeof(desc));
