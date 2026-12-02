@@ -1,0 +1,10 @@
+# WDK build output
+obj*/
+build*.log
+build*.err
+build*.wrn
+
+# VM disk images and ISOs
+vm/
+*.iso
+*.qcow2
