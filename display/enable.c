@@ -377,7 +377,25 @@ DrvEscape(
     switch (iEsc) {
     case QUERYESCSUPPORT:
         return cjIn >= sizeof(ULONG) && pvIn != NULL &&
-               *(ULONG *)pvIn == VIOGPU_ESCAPE_GET_PREFERRED_MODE;
+               (*(ULONG *)pvIn == VIOGPU_ESCAPE_GET_PREFERRED_MODE ||
+                *(ULONG *)pvIn == VIOGPU_ESCAPE_FLUSH_CONTROL);
+
+    case VIOGPU_ESCAPE_FLUSH_CONTROL: {
+        VIOGPU_FLUSH_CONTROL control;
+        VIOGPU_FLUSH_STATS stats;
+
+        if (cjIn < sizeof(control) || pvIn == NULL || cjOut < sizeof(stats) || pvOut == NULL) {
+            return 0;
+        }
+        memcpy(&control, pvIn, sizeof(control));
+        if (EngDeviceIoControl(ppdev->hDriver, IOCTL_VIOGPU_FLUSH_CONTROL,
+                               &control, sizeof(control),
+                               &stats, sizeof(stats), &cjReturned) != 0) {
+            return 0;
+        }
+        memcpy(pvOut, &stats, sizeof(stats));
+        return 1;
+    }
 
     case VIOGPU_ESCAPE_GET_PREFERRED_MODE:
         if (cjOut < sizeof(preferred) || pvOut == NULL ||

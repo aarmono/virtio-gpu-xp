@@ -19,7 +19,7 @@ Tested in an XP SP3 guest under QEMU 11.1 (TCG), driven headless by keystrokes a
 | Area | State |
 |---|---|
 | Transport, bring-up, mode list, mode set (sections 3, 5.1, 5.2) | Working |
-| Drawing hooks and flush (sections 5.3, 8, 9.3) | Working; coalescing seen once in about 40,000 flushes (section 8) |
+| Drawing hooks and flush (sections 5.3, 8, 9.3) | Working. Flushes are batched once per clock tick (section 8); measured under TCG only |
 | Hardware cursor (sections 5.4, 5.5, 9.4) | Working as far as the host trace shows; on-screen appearance not checked |
 | Reset and power (section 5.7) | Full-screen text and back works, as do the reset at shutdown, hibernate and resume, and the bugcheck screen. **Standby (S3) is refused by the driver**, because waking from it ends in a bugcheck |
 | Mode change at run time | Not exercised |
@@ -92,7 +92,7 @@ Errors are `0x1200`–`0x1205` (unspecified, out of memory, invalid scanout, inv
 
 **Resource IDs:** chosen by the guest, nonzero. Use 1 for the framebuffer and 2 for the cursor.
 
-**Descriptor layout:** on `controlq`, one device-readable descriptor for the request (two for `ATTACH_BACKING`, whose entry array is separate), then one device-writable descriptor for the response. Descriptors are assigned statically per request type (synchronous command, flush pair, cursor transfer), so the head index in a used-ring entry says which request completed and fences are unnecessary.
+**Descriptor layout:** on `controlq`, one device-readable descriptor for the request (two for `ATTACH_BACKING`, whose entry array is separate), then one device-writable descriptor for the response. Descriptors are assigned statically per request type (synchronous command, each of four flush pairs, cursor transfer), so the head index in a used-ring entry says which request completed and fences are unnecessary.
 
 On `cursorq` the driver sends a single device-readable descriptor with no response buffer, despite the response column above. **Confirmed** in QEMU's `virtio_gpu_handle_cursor`: it reads exactly 56 bytes (`sizeof(struct virtio_gpu_update_cursor)`) from the device-readable part, for `MOVE_CURSOR` as well as `UPDATE_CURSOR`, never touches a device-writable descriptor, and completes the element with a used length of 0. A shorter buffer is dropped without any error reaching the guest.
 
@@ -214,6 +214,7 @@ Defined with `CTL_CODE(FILE_DEVICE_VIDEO, 0x800 + n, METHOD_BUFFERED, FILE_ANY_A
 | 2 | `IOCTL_VIOGPU_SET_CURSOR` | position, visible flag, hot spot; pixels already in the shared cursor buffer | Sequence 5.4 |
 | 3 | `IOCTL_VIOGPU_MOVE_CURSOR` | position, visible flag | Sequence 5.5 |
 | 4 | `IOCTL_VIOGPU_GET_PREFERRED_MODE` | none | Sequence 5.6 step 3; returns the preferred size and a change counter |
+| 5 | `IOCTL_VIOGPU_FLUSH_CONTROL` | hold-off in ms (or keep), a note for the debug log | Sets the flush hold-off and returns the flush counters (section 8). Also reachable from user mode as `VIOGPU_ESCAPE_FLUSH_CONTROL` |
 
 ## 7. Framebuffer memory
 
@@ -231,18 +232,33 @@ The miniport allocates the framebuffer once at start, as nonpaged memory sized f
 
 Goals: the first update after idle goes out immediately; bursts are coalesced; the last update is never stranded.
 
-State in the miniport: `pending` (rectangle, possibly empty) and `inFlight` (boolean).
+State in the miniport: `pending` (a list of up to four rectangles), `inFlight` (flush pairs on the queue) and `holdOff` (a timer is running).
 
 1. The display driver accumulates a bounding rectangle in its `PDEV` during each hooked call.
 2. At the end of every hooked call it sends that rectangle with `IOCTL_VIOGPU_FLUSH` and clears it. The display driver does no throttling and keeps nothing between calls.
-3. In the miniport, a flush request is merged into `pending`. If `inFlight` is false, the miniport submits `pending` as sequence 5.3 and sets `inFlight`.
-4. The completion DPC clears `inFlight` and, if `pending` is non-empty, submits it.
+3. In the miniport, a flush request is added to `pending`. If nothing is in flight and the hold-off is not running, the miniport submits the whole list as one batch: sequence 5.3 once per rectangle, one kick.
+4. Submitting a batch starts the hold-off: a one-shot kernel timer (`KeSetTimer`, imported from `ntoskrnl.exe`) set for 1 ms. It fires at the guest's next clock tick, so a batch goes out at most once per tick, about 64 a second in the test guest.
+5. The completion DPC and the timer DPC each submit `pending` if it is non-empty and the other condition has cleared too.
 
-Steps 3 and 4 run under one spin lock, using preallocated request and response buffers. Nothing in this path allocates or waits. The host round trip is the rate limit: at most one flush pair is outstanding, and everything drawn meanwhile goes out as one merged rectangle when it completes.
+All of this runs under one spin lock, using preallocated request and response buffers. Nothing in this path allocates or waits. After idle the first update still goes out at once; only updates that follow it within a tick are held, and the timer sends the last of them.
+
+**Pending list.** A new rectangle is merged into the listed one whose union with it wastes the fewest pixels (pixels in the union that neither covers), if that is at most 4,096 or the list is full; otherwise it takes a new entry. Distant small updates therefore stay separate instead of growing into one screen-sized transfer.
+
+**Measured** with `ddtest bench` under QEMU TCG at 1920×1080, hold-off off and on, two passes each (both shown):
+
+| Workload | Off | On | Batches off → on |
+|---|---|---|---|
+| 20,000 small `TextOut` calls | 29.7 s, 29.1 s | 16.4 s, 16.3 s | 20,053 → 1,051 |
+| 600 blits of 320×240 from memory | 1.42 s, 1.59 s | 0.97 s, 1.00 s | 603 → 63 |
+| 600 full-screen DirectDraw locks (with a balloon up, section 9.5) | 9.6 s, 9.2 s | 6.6 s, 6.4 s | 4,219 → 424 |
+
+The blit row is also the cost: an application drawing faster than the tick rate has most of its frames merged before the host sees them. Not measured: a guest under hardware virtualization, where the user intends to run this, and interactive latency.
+
+**Tuning and limits.** `VIOGPU_FLUSH_HOLDOFF_MS` in the miniport sets the default; 0 turns the hold-off off. `IOCTL_VIOGPU_FLUSH_CONTROL` (section 6.3) changes it at run time and returns the counters; any process can reach it through `ExtEscape`, which is acceptable for measuring but should be reviewed before release. A device reset leaves a running timer alone: it fires, finds nothing pending and clears its flag. The timer is never cancelled, on the assumption that the miniport is not unloaded while the system runs.
 
 **Rejected: display-side throttle plus GDI's sync timer.** An earlier version of this section had the display driver hold back rectangles drawn within 8 ms of its last flush and rely on `DrvSynchronizeSurface` with `DSS_TIMER_EVENT` (`GCAPS2_SYNCTIMER`) to send them. Measured in the XP SP3 test guest under QEMU TCG, that timer fired 64 times in 4,781 ms, about 75 ms apart, so a held-back rectangle could wait that long. Two details from that experiment, in case the sync path is ever wanted again: GDI only calls `DrvSynchronizeSurface` if `HOOK_SYNCHRONIZE` is among the surface's hook flags, and it also calls it with `fl` 0 before touching the surface directly.
 
-**Merging is rare in practice.** Under QEMU TCG the host answers a flush before the guest's next drawing call arrives. Scrolling a console for 45 seconds produced about 19,000 requests and the same number of submissions. `ddtest burst` (3,000 full-screen lock and unlock cycles) produced one merged request in about 20,700. So the merge path has run, without error, but only once; a faster guest (hardware virtualization) would hit it more often.
+**Before the hold-off, merging was rare.** Under QEMU TCG the host answers a flush before the guest's next drawing call arrives. With only the in-flight rule, scrolling a console for 45 seconds produced about 19,000 requests and the same number of submissions, and `ddtest burst` (3,000 full-screen lock and unlock cycles) produced one merged request in about 20,700. With the hold-off the merge path runs on nearly every batch.
 
 ## 9. Display driver
 
@@ -340,7 +356,7 @@ The lock tracking is what makes this correct: an application writing through the
 | DPC | Dispatch | Drain used rings, complete requests, submit `pending` flush and latest cursor state |
 | `HwResetHw` | Any, possibly bugcheck | Register write and status read-back, no lock |
 
-One spin lock covers both virtqueues, the request buffers and the flush and cursor state; the cursor transfer on `controlq` drives `cursorq`, so separate locks would have to nest. `controlq` carries at most one flush pair, one cursor transfer and one synchronous command at a time, each with its own fixed descriptors and buffers.
+One spin lock covers both virtqueues, the request buffers and the flush and cursor state; the cursor transfer on `controlq` drives `cursorq`, so separate locks would have to nest. `controlq` carries at most one flush batch (up to four pairs), one cursor transfer and one synchronous command at a time, each with its own fixed descriptors and buffers.
 
 ## 11. Open questions
 

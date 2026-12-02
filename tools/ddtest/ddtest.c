@@ -15,12 +15,19 @@
  * makes the driver send the whole screen and waits again. A host screenshot
  * taken in each wait should be the same; a difference means the driver sent
  * too small a rectangle for one of the shapes.
+ *
+ * "ddtest bench [ms]" times three workloads (small text calls, an animation
+ * blitted from memory, full-screen locks) with the miniport's flush hold-off
+ * off and at ms (default 1), and reports how many flushes each one sent.
  */
 
 #define INITGUID
 #include <windows.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <ddraw.h>
+#include <winioctl.h>
+#include "viogpu_ioctl.h"
 
 static FILE *g_log;
 
@@ -116,12 +123,167 @@ DrawPaths(
     ReleaseDC(NULL, dc);
 }
 
+/* ---- "ddtest bench": flush hold-off measurements ------------------------- */
+
+#define BENCH_TEXT_CALLS    20000
+#define BENCH_BLIT_FRAMES   600
+#define BENCH_LOCK_CYCLES   600
+
+/* Read the miniport's flush counters, setting the hold-off unless it is KEEP. */
+static BOOL
+FlushControl(
+    ULONG holdOffMs,
+    ULONG note,
+    VIOGPU_FLUSH_STATS *stats
+    )
+{
+    VIOGPU_FLUSH_CONTROL control;
+    HDC dc = GetDC(NULL);
+    int result;
+
+    control.HoldOffMs = holdOffMs;
+    control.Note = note;
+    result = ExtEscape(dc, VIOGPU_ESCAPE_FLUSH_CONTROL, sizeof(control), (LPCSTR)&control,
+                       sizeof(*stats), (LPSTR)stats);
+    ReleaseDC(NULL, dc);
+    return result > 0;
+}
+
+/* Many small GDI calls, as a console or a document being typed and scrolled makes. */
+static void
+BenchText(
+    void
+    )
+{
+    HDC dc = GetDC(NULL);
+    char text[32];
+    int i;
+
+    SetBkMode(dc, OPAQUE);
+    for (i = 0; i < BENCH_TEXT_CALLS; i++) {
+        int row = i % 30;
+        int column = (i / 30) % 4;
+
+        SetTextColor(dc, RGB(i & 255, (i >> 3) & 255, 255 - (i & 255)));
+        wsprintfA(text, "line %06d", i);
+        TextOutA(dc, 40 + column * 150, 60 + row * 16, text, lstrlenA(text));
+    }
+    GdiFlush();
+    ReleaseDC(NULL, dc);
+}
+
+/* An animation: 320x240 frames blitted from memory as fast as they will go. */
+static void
+BenchBlit(
+    void
+    )
+{
+    HDC dc = GetDC(NULL);
+    HDC mem = CreateCompatibleDC(dc);
+    HBITMAP bitmap = CreateCompatibleBitmap(dc, 320, 240);
+    HGDIOBJ old = SelectObject(mem, bitmap);
+    RECT bar;
+    int i;
+
+    for (i = 0; i < BENCH_BLIT_FRAMES; i++) {
+        PatBlt(mem, 0, 0, 320, 240, (i & 1) ? WHITENESS : BLACKNESS);
+        bar.left = i % 300;
+        bar.top = 0;
+        bar.right = bar.left + 20;
+        bar.bottom = 240;
+        FillRect(mem, &bar, (HBRUSH)GetStockObject(GRAY_BRUSH));
+        BitBlt(dc, 660, 60, 320, 240, mem, 0, 0, SRCCOPY);
+    }
+    GdiFlush();
+    SelectObject(mem, old);
+    DeleteObject(bitmap);
+    DeleteDC(mem);
+    ReleaseDC(NULL, dc);
+}
+
+/* Full-screen DirectDraw lock and unlock cycles: the largest flushes there are. */
+static void
+BenchLock(
+    LPDIRECTDRAWSURFACE7 primary
+    )
+{
+    DDSURFACEDESC2 desc;
+    int i;
+
+    for (i = 0; i < BENCH_LOCK_CYCLES; i++) {
+        ZeroMemory(&desc, sizeof(desc));
+        desc.dwSize = sizeof(desc);
+        if (FAILED(IDirectDrawSurface7_Lock(primary, NULL, &desc,
+                                            DDLOCK_WAIT | DDLOCK_SURFACEMEMORYPTR, NULL))) {
+            return;
+        }
+        IDirectDrawSurface7_Unlock(primary, NULL);
+    }
+}
+
+/*
+ * Run each workload with the hold-off off and on, twice over, and report the
+ * time and what the miniport sent. The same figures go to the driver's debug
+ * log, whose note is 100 x workload + hold-off before a run and the elapsed
+ * milliseconds after it.
+ */
+static int
+Bench(
+    LPDIRECTDRAWSURFACE7 primary,
+    ULONG holdOffOn
+    )
+{
+    static const char *const names[] = { "text", "blit", "lock" };
+    VIOGPU_FLUSH_STATS original;
+    VIOGPU_FLUSH_STATS before;
+    VIOGPU_FLUSH_STATS after;
+    DWORD started;
+    DWORD elapsed;
+    int pass;
+    int workload;
+    int setting;
+
+    if (!FlushControl(VIOGPU_HOLDOFF_KEEP, 0, &original)) {
+        Report("bench: the driver does not support the flush control escape\n");
+        return 1;
+    }
+    Report("bench: hold-off was %lu ms; comparing 0 with %lu\n", original.HoldOffMs, holdOffOn);
+    Report("workload hold-off     ms requests  submits    rects   timer\n");
+
+    for (pass = 0; pass < 2; pass++) {
+        for (workload = 0; workload < 3; workload++) {
+            for (setting = 0; setting < 2; setting++) {
+                ULONG holdOff = setting ? holdOffOn : 0;
+
+                Sleep(500);
+                FlushControl(holdOff, 100 * (workload + 1) + holdOff, &before);
+                started = GetTickCount();
+                switch (workload) {
+                case 0:  BenchText(); break;
+                case 1:  BenchBlit(); break;
+                default: BenchLock(primary); break;
+                }
+                elapsed = GetTickCount() - started;
+                FlushControl(VIOGPU_HOLDOFF_KEEP, elapsed, &after);
+                Report("%-8s %8lu %6lu %8lu %8lu %8lu %7lu\n", names[workload], holdOff, elapsed,
+                       after.Requests - before.Requests, after.Submits - before.Submits,
+                       after.Rects - before.Rects, after.TimerFires - before.TimerFires);
+            }
+        }
+    }
+
+    FlushControl(original.HoldOffMs, 0, &after);
+    Report("bench: done, hold-off back to %lu ms\n", after.HoldOffMs);
+    return 0;
+}
+
 int __cdecl
 main(
     int argc,
     char **argv
     )
 {
+    BOOL bench = argc > 1 && lstrcmpiA(argv[1], "bench") == 0;
     BOOL burst = argc > 1 && lstrcmpiA(argv[1], "burst") == 0;
     BOOL paths = argc > 1 && lstrcmpiA(argv[1], "paths") == 0;
     DWORD started;
@@ -166,6 +328,18 @@ main(
     if (FAILED(hr)) {
         Report("CreateSurface(primary) failed: 0x%08lx\n", hr);
         return 1;
+    }
+
+    if (bench) {
+        int result = Bench(primary, argc > 2 ? (ULONG)atoi(argv[2]) : 1);
+
+        Sleep(60000);       /* keep the console up for a screenshot */
+        IDirectDrawSurface7_Release(primary);
+        IDirectDraw7_Release(dd);
+        if (g_log != NULL) {
+            fclose(g_log);
+        }
+        return result;
     }
 
     if (paths) {

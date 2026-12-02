@@ -52,6 +52,18 @@ __declspec(dllimport) PVOID __stdcall MmMapLockedPagesSpecifyCache(PVOID Mdl, CC
                                                                    ULONG Priority);
 __declspec(dllimport) VOID __stdcall MmUnmapLockedPages(PVOID BaseAddress, PVOID Mdl);
 
+/*
+ * Nor a one-shot timer shorter than a second, which the flush hold-off needs
+ * (DESIGN.md section 8). KTIMER and KDPC are opaque here for the same reason
+ * as the MDL; on 32-bit XP they are 40 and 32 bytes.
+ */
+__declspec(dllimport) VOID __stdcall KeInitializeTimer(PVOID Timer);
+__declspec(dllimport) VOID __stdcall KeInitializeDpc(PVOID Dpc, PVOID DeferredRoutine,
+                                                     PVOID DeferredContext);
+__declspec(dllimport) BOOLEAN __stdcall KeSetTimer(PVOID Timer, LARGE_INTEGER DueTime, PVOID Dpc);
+
+#define VIOGPU_KOBJECT_QWORDS       8       /* 64 bytes: room for either object */
+
 #define VIOGPU_USER_MODE            1       /* KPROCESSOR_MODE UserMode */
 #define VIOGPU_MM_CACHED            1       /* MEMORY_CACHING_TYPE MmCached */
 #define VIOGPU_NORMAL_PAGE_PRIORITY 16      /* MM_PAGE_PRIORITY NormalPagePriority */
@@ -79,10 +91,11 @@ C_ASSERT(VIOGPU_USED_OFFSET + 4 + 8 * VIOGPU_QUEUE_SIZE + 2 <= VIOGPU_PAGE_SIZE)
 C_ASSERT(VIOGPU_FB_BYTES % VIOGPU_PAGE_SIZE == 0);
 
 /*
- * DMA block: one page per queue, one page of command/response buffers, then
- * the framebuffer's backing entry array.
+ * DMA block: one page per queue, one page of command/response buffers, one
+ * page of flush slots, then the framebuffer's backing entry array.
  */
-#define VIOGPU_ENTRY_OFFSET     ((VIOGPU_NUM_QUEUES + 1) * VIOGPU_PAGE_SIZE)
+#define VIOGPU_SLOT_PAGE_OFFSET ((VIOGPU_NUM_QUEUES + 1) * VIOGPU_PAGE_SIZE)
+#define VIOGPU_ENTRY_OFFSET     ((VIOGPU_NUM_QUEUES + 2) * VIOGPU_PAGE_SIZE)
 #define VIOGPU_ENTRY_PAGES      ((VIOGPU_ENTRY_BYTES + VIOGPU_PAGE_SIZE - 1) / VIOGPU_PAGE_SIZE)
 
 /* The cursor shape buffer follows, so it is contiguous and page aligned. */
@@ -96,12 +109,8 @@ C_ASSERT(VIOGPU_FB_BYTES % VIOGPU_PAGE_SIZE == 0);
 #define VIOGPU_RESP_BYTES       sizeof(VIRTIO_GPU_RESP_EDID)
 C_ASSERT(VIOGPU_RESP_OFFSET + VIOGPU_RESP_BYTES <= VIOGPU_PAGE_SIZE);
 
-/* The asynchronous requests have their own buffers in the same page. */
+/* The asynchronous cursor requests have their own buffers in the same page. */
 #define VIOGPU_FLUSH_OFFSET     2048
-#define VIOGPU_TRANSFER_CMD     0
-#define VIOGPU_TRANSFER_RESP    64
-#define VIOGPU_FLUSH_CMD        128
-#define VIOGPU_FLUSH_RESP       192
 #define VIOGPU_CURSOR_XFER_CMD  256     /* control queue: cursor shape transfer */
 #define VIOGPU_CURSOR_XFER_RESP 320
 #define VIOGPU_CURSOR_ENTRY     384     /* the cursor resource's backing entry */
@@ -110,13 +119,41 @@ C_ASSERT(VIOGPU_FLUSH_OFFSET + VIOGPU_CURSOR_CMD + sizeof(VIRTIO_GPU_UPDATE_CURS
 C_ASSERT(VIOGPU_RESP_OFFSET + VIOGPU_RESP_BYTES <= VIOGPU_FLUSH_OFFSET);
 
 /*
+ * Screen updates go out in batches of up to VIOGPU_FLUSH_SLOTS rectangles,
+ * each a TRANSFER_TO_HOST_2D and RESOURCE_FLUSH pair with its own buffers in
+ * the slot page and its own descriptors.
+ */
+#define VIOGPU_FLUSH_SLOTS      4
+#define VIOGPU_SLOT_BYTES       256
+#define VIOGPU_TRANSFER_CMD     0       /* offsets within a slot */
+#define VIOGPU_TRANSFER_RESP    64
+#define VIOGPU_FLUSH_CMD        128
+#define VIOGPU_FLUSH_RESP       192
+C_ASSERT(VIOGPU_FLUSH_SLOTS * VIOGPU_SLOT_BYTES <= VIOGPU_PAGE_SIZE);
+
+/*
+ * Rectangles are merged while they wait if the union covers at most this many
+ * pixels that neither covers alone; copying that much costs less than another
+ * command.
+ */
+#define VIOGPU_MERGE_SLACK      4096
+
+/*
+ * After a batch goes out, hold the next one back this long (DESIGN.md
+ * section 8). The timer fires on a clock tick, so anything from 1 up to the
+ * tick length means "at the next tick". 0 turns the hold-off off.
+ */
+#define VIOGPU_FLUSH_HOLDOFF_MS 1
+
+/*
  * Control-queue descriptors are assigned statically, so the head index in a
  * used-ring entry says which request completed.
  */
 #define VIOGPU_DESC_SYNC        0       /* 0..2: synchronous command */
-#define VIOGPU_DESC_TRANSFER    3       /* 3..4: flush pair, TRANSFER_TO_HOST_2D */
-#define VIOGPU_DESC_FLUSH       5       /* 5..6: flush pair, RESOURCE_FLUSH */
 #define VIOGPU_DESC_CURSOR_XFER 7       /* 7..8: cursor shape TRANSFER_TO_HOST_2D */
+#define VIOGPU_DESC_SLOT        9       /* four per flush slot: transfer, flush */
+#define VIOGPU_DESC_COUNT       (VIOGPU_DESC_SLOT + 4 * VIOGPU_FLUSH_SLOTS)
+C_ASSERT(VIOGPU_DESC_COUNT <= VIOGPU_QUEUE_SIZE);
 
 /* 20 us stalls; about two seconds before a command is declared lost. */
 #define VIOGPU_POLL_STALL_US    20
@@ -161,11 +198,20 @@ typedef struct _VIOGPU_DEVICE_EXTENSION {
 
     /* DESIGN.md section 8. All guarded by Lock. */
     BOOLEAN SyncDone;           /* the synchronous command has completed */
-    BOOLEAN FlushInFlight;      /* a flush pair is on the queue */
-    BOOLEAN PendingValid;       /* Pending holds a rectangle to send next */
-    VIOGPU_RECT Pending;
+    BOOLEAN HoldOffActive;      /* the hold-off timer is set and has not fired */
+    BOOLEAN TimerReady;
+    PUCHAR SlotBuf;             /* VIOGPU_FLUSH_SLOTS command/response buffers */
+    ULONGLONG SlotBufPa;
+    ULONG FlushInFlight;        /* flush pairs on the queue; 0 when idle */
+    ULONG NumPending;           /* rectangles in Pending[] to send next */
+    VIOGPU_RECT Pending[VIOGPU_FLUSH_SLOTS];
+    ULONG HoldOffMs;
     ULONG FlushRequests;
     ULONG FlushSubmits;
+    ULONG FlushRects;
+    ULONG FlushTimerFires;
+    ULONGLONG HoldOffTimer[VIOGPU_KOBJECT_QWORDS];  /* KTIMER */
+    ULONGLONG HoldOffDpc[VIOGPU_KOBJECT_QWORDS];    /* KDPC */
 
     /* Hardware cursor, DESIGN.md 5.4 and 5.5. All guarded by Lock. */
     PUCHAR CursorBuffer;        /* 64x64 BGRA, written by the display driver */
@@ -294,9 +340,12 @@ ViogpuResetDevice(
     Ext->ModeActive = FALSE;
     Ext->ResourceCreated = FALSE;
 
-    /* Whatever was on the queues will never complete. */
-    Ext->FlushInFlight = FALSE;
-    Ext->PendingValid = FALSE;
+    /*
+     * Whatever was on the queues will never complete. A hold-off timer that
+     * is set stays set: it fires, finds nothing to send and clears its flag.
+     */
+    Ext->FlushInFlight = 0;
+    Ext->NumPending = 0;
 
     /* The host forgets the cursor; CursorShapeValid lets mode set replay it. */
     Ext->CursorResourceCreated = FALSE;
@@ -342,7 +391,7 @@ ViogpuSetupQueue(
 
     CommonWrite16(Ext, VIRTIO_COMMON_Q_SELECT, Index);
     size = CommonRead16(Ext, VIRTIO_COMMON_Q_SIZE);
-    if (size < 2) {
+    if (size < (Index == VIRTIO_GPU_QUEUE_CONTROL ? VIOGPU_DESC_COUNT : 2)) {
         ViogpuLog(("queue %u: size %u unusable\n", Index, size));
         return FALSE;
     }
@@ -450,8 +499,9 @@ Fail:
 /* ---- Asynchronous flush ------------------------------------------------- */
 
 /*
- * Put Ext->Pending on the control queue as a TRANSFER_TO_HOST_2D and
- * RESOURCE_FLUSH pair (DESIGN.md 5.3). Lock held; no flush in flight.
+ * Put every rectangle in Ext->Pending on the control queue, each as a
+ * TRANSFER_TO_HOST_2D and RESOURCE_FLUSH pair (DESIGN.md 5.3), with one kick,
+ * and start the hold-off. Lock held; nothing in flight, hold-off not active.
  */
 static VOID
 ViogpuSubmitPendingFlush(
@@ -459,78 +509,136 @@ ViogpuSubmitPendingFlush(
     )
 {
     VIOGPU_QUEUE *q = &Ext->Queue[VIRTIO_GPU_QUEUE_CONTROL];
-    VIRTIO_GPU_TRANSFER_TO_HOST_2D *transfer =
-        (VIRTIO_GPU_TRANSFER_TO_HOST_2D *)(Ext->FlushBuf + VIOGPU_TRANSFER_CMD);
-    VIRTIO_GPU_RESOURCE_FLUSH *flush =
-        (VIRTIO_GPU_RESOURCE_FLUSH *)(Ext->FlushBuf + VIOGPU_FLUSH_CMD);
-    VIRTIO_GPU_RECT rect;
+    ULONG stride;
+    ULONG count = Ext->NumPending;
     USHORT availIdx;
+    ULONG i;
 
-    Ext->PendingValid = FALSE;
-    if (!Ext->QueuesLive || !Ext->ModeActive) {
+    Ext->NumPending = 0;
+    if (count == 0 || !Ext->QueuesLive || !Ext->ModeActive) {
         return;
     }
 
-    rect.X = Ext->Pending.Left;
-    rect.Y = Ext->Pending.Top;
-    rect.Width = Ext->Pending.Right - Ext->Pending.Left;
-    rect.Height = Ext->Pending.Bottom - Ext->Pending.Top;
-
-    VideoPortZeroMemory(transfer, sizeof(*transfer));
-    transfer->Hdr.Type = VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D;
-    transfer->Rect = rect;
-    transfer->Offset = (ULONGLONG)rect.Y * (Ext->Modes[Ext->CurrentMode].Width * 4) +
-                       (ULONGLONG)rect.X * 4;
-    transfer->ResourceId = VIOGPU_FB_RESOURCE;
-
-    VideoPortZeroMemory(flush, sizeof(*flush));
-    flush->Hdr.Type = VIRTIO_GPU_CMD_RESOURCE_FLUSH;
-    flush->Rect = rect;
-    flush->ResourceId = VIOGPU_FB_RESOURCE;
-
-    q->Desc[VIOGPU_DESC_TRANSFER].Addr = Ext->FlushBufPa + VIOGPU_TRANSFER_CMD;
-    q->Desc[VIOGPU_DESC_TRANSFER].Len = sizeof(*transfer);
-    q->Desc[VIOGPU_DESC_TRANSFER].Flags = VRING_DESC_F_NEXT;
-    q->Desc[VIOGPU_DESC_TRANSFER].Next = VIOGPU_DESC_TRANSFER + 1;
-    q->Desc[VIOGPU_DESC_TRANSFER + 1].Addr = Ext->FlushBufPa + VIOGPU_TRANSFER_RESP;
-    q->Desc[VIOGPU_DESC_TRANSFER + 1].Len = sizeof(VIRTIO_GPU_CTRL_HDR);
-    q->Desc[VIOGPU_DESC_TRANSFER + 1].Flags = VRING_DESC_F_WRITE;
-    q->Desc[VIOGPU_DESC_TRANSFER + 1].Next = 0;
-
-    q->Desc[VIOGPU_DESC_FLUSH].Addr = Ext->FlushBufPa + VIOGPU_FLUSH_CMD;
-    q->Desc[VIOGPU_DESC_FLUSH].Len = sizeof(*flush);
-    q->Desc[VIOGPU_DESC_FLUSH].Flags = VRING_DESC_F_NEXT;
-    q->Desc[VIOGPU_DESC_FLUSH].Next = VIOGPU_DESC_FLUSH + 1;
-    q->Desc[VIOGPU_DESC_FLUSH + 1].Addr = Ext->FlushBufPa + VIOGPU_FLUSH_RESP;
-    q->Desc[VIOGPU_DESC_FLUSH + 1].Len = sizeof(VIRTIO_GPU_CTRL_HDR);
-    q->Desc[VIOGPU_DESC_FLUSH + 1].Flags = VRING_DESC_F_WRITE;
-    q->Desc[VIOGPU_DESC_FLUSH + 1].Next = 0;
-
-    /* Both requests, in order, with one kick. */
+    stride = Ext->Modes[Ext->CurrentMode].Width * 4;
     availIdx = q->Avail->Idx;
-    q->Avail->Ring[availIdx % q->Size] = VIOGPU_DESC_TRANSFER;
-    q->Avail->Ring[(USHORT)(availIdx + 1) % q->Size] = VIOGPU_DESC_FLUSH;
-    q->Avail->Idx = (USHORT)(availIdx + 2);
+
+    for (i = 0; i < count; i++) {
+        PUCHAR slot = Ext->SlotBuf + i * VIOGPU_SLOT_BYTES;
+        ULONGLONG slotPa = Ext->SlotBufPa + i * VIOGPU_SLOT_BYTES;
+        USHORT desc = (USHORT)(VIOGPU_DESC_SLOT + 4 * i);
+        VIRTIO_GPU_TRANSFER_TO_HOST_2D *transfer =
+            (VIRTIO_GPU_TRANSFER_TO_HOST_2D *)(slot + VIOGPU_TRANSFER_CMD);
+        VIRTIO_GPU_RESOURCE_FLUSH *flush =
+            (VIRTIO_GPU_RESOURCE_FLUSH *)(slot + VIOGPU_FLUSH_CMD);
+        VIRTIO_GPU_RECT rect;
+
+        rect.X = Ext->Pending[i].Left;
+        rect.Y = Ext->Pending[i].Top;
+        rect.Width = Ext->Pending[i].Right - Ext->Pending[i].Left;
+        rect.Height = Ext->Pending[i].Bottom - Ext->Pending[i].Top;
+
+        VideoPortZeroMemory(transfer, sizeof(*transfer));
+        transfer->Hdr.Type = VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D;
+        transfer->Rect = rect;
+        transfer->Offset = (ULONGLONG)rect.Y * stride + (ULONGLONG)rect.X * 4;
+        transfer->ResourceId = VIOGPU_FB_RESOURCE;
+
+        VideoPortZeroMemory(flush, sizeof(*flush));
+        flush->Hdr.Type = VIRTIO_GPU_CMD_RESOURCE_FLUSH;
+        flush->Rect = rect;
+        flush->ResourceId = VIOGPU_FB_RESOURCE;
+
+        q->Desc[desc].Addr = slotPa + VIOGPU_TRANSFER_CMD;
+        q->Desc[desc].Len = sizeof(*transfer);
+        q->Desc[desc].Flags = VRING_DESC_F_NEXT;
+        q->Desc[desc].Next = desc + 1;
+        q->Desc[desc + 1].Addr = slotPa + VIOGPU_TRANSFER_RESP;
+        q->Desc[desc + 1].Len = sizeof(VIRTIO_GPU_CTRL_HDR);
+        q->Desc[desc + 1].Flags = VRING_DESC_F_WRITE;
+        q->Desc[desc + 1].Next = 0;
+
+        q->Desc[desc + 2].Addr = slotPa + VIOGPU_FLUSH_CMD;
+        q->Desc[desc + 2].Len = sizeof(*flush);
+        q->Desc[desc + 2].Flags = VRING_DESC_F_NEXT;
+        q->Desc[desc + 2].Next = desc + 3;
+        q->Desc[desc + 3].Addr = slotPa + VIOGPU_FLUSH_RESP;
+        q->Desc[desc + 3].Len = sizeof(VIRTIO_GPU_CTRL_HDR);
+        q->Desc[desc + 3].Flags = VRING_DESC_F_WRITE;
+        q->Desc[desc + 3].Next = 0;
+
+        q->Avail->Ring[availIdx % q->Size] = desc;
+        availIdx++;
+        q->Avail->Ring[availIdx % q->Size] = (USHORT)(desc + 2);
+        availIdx++;
+    }
+
+    /* Every request, in order, with one kick. */
+    q->Avail->Idx = availIdx;
     VideoPortWriteRegisterUshort(q->Notify, q->Index);
 
-    Ext->FlushInFlight = TRUE;
+    Ext->FlushInFlight = count;
     Ext->FlushSubmits++;
+    Ext->FlushRects += count;
     if ((Ext->FlushSubmits & 0xFF) == 0) {
-        ViogpuLog(("flush: %u requests, %u submits\n", Ext->FlushRequests, Ext->FlushSubmits));
+        ViogpuLog(("flush: %u requests, %u submits, %u rects, %u timer\n", Ext->FlushRequests,
+                   Ext->FlushSubmits, Ext->FlushRects, Ext->FlushTimerFires));
+    }
+
+    /* Whatever is drawn before the timer fires goes out as the next batch. */
+    if (Ext->HoldOffMs != 0 && Ext->TimerReady) {
+        LARGE_INTEGER due;
+
+        due.QuadPart = -(LONGLONG)Ext->HoldOffMs * 10000;   /* relative, 100 ns units */
+        Ext->HoldOffActive = TRUE;
+        KeSetTimer(Ext->HoldOffTimer, due, Ext->HoldOffDpc);
     }
 }
 
-/* Log a flush-pair response that is not OK_NODATA. Lock held. */
+/* Send what is pending unless a batch is in flight or the hold-off is running. Lock held. */
 static VOID
-ViogpuCheckFlushResponse(
-    PVIOGPU_DEVICE_EXTENSION Ext,
-    ULONG Offset
+ViogpuTrySubmitFlush(
+    PVIOGPU_DEVICE_EXTENSION Ext
     )
 {
-    VIRTIO_GPU_CTRL_HDR *resp = (VIRTIO_GPU_CTRL_HDR *)(Ext->FlushBuf + Offset);
+    if (Ext->NumPending != 0 && Ext->FlushInFlight == 0 && !Ext->HoldOffActive) {
+        ViogpuSubmitPendingFlush(Ext);
+    }
+}
 
+/* The hold-off timer's DPC: the window is over, so send what gathered in it. */
+static VOID __stdcall
+ViogpuHoldOffDpc(
+    PVOID Dpc,
+    PVOID Context,
+    PVOID SystemArgument1,
+    PVOID SystemArgument2
+    )
+{
+    PVIOGPU_DEVICE_EXTENSION ext = Context;
+
+    UNREFERENCED_PARAMETER(Dpc);
+    UNREFERENCED_PARAMETER(SystemArgument1);
+    UNREFERENCED_PARAMETER(SystemArgument2);
+
+    VideoPortAcquireSpinLockAtDpcLevel(ext, ext->Lock);
+    ext->HoldOffActive = FALSE;
+    ext->FlushTimerFires++;
+    ViogpuTrySubmitFlush(ext);
+    VideoPortReleaseSpinLockFromDpcLevel(ext, ext->Lock);
+}
+
+/* Log an asynchronous request's response that is not OK_NODATA. Lock held. */
+static VOID
+ViogpuCheckResponse(
+    const UCHAR *Response,
+    ULONG Id
+    )
+{
+    const VIRTIO_GPU_CTRL_HDR *resp = (const VIRTIO_GPU_CTRL_HDR *)Response;
+
+    UNREFERENCED_PARAMETER(Id);
     if (resp->Type != VIRTIO_GPU_RESP_OK_NODATA) {
-        ViogpuLog(("flush pair: response %04x at offset %u\n", resp->Type, Offset));
+        ViogpuLog(("async request %u: response %04x\n", Id, resp->Type));
     }
 }
 
@@ -708,21 +816,9 @@ ViogpuDrain(
             Ext->SyncDone = TRUE;
             break;
 
-        case VIOGPU_DESC_TRANSFER:
-            ViogpuCheckFlushResponse(Ext, VIOGPU_TRANSFER_RESP);
-            break;
-
-        case VIOGPU_DESC_FLUSH:
-            ViogpuCheckFlushResponse(Ext, VIOGPU_FLUSH_RESP);
-            Ext->FlushInFlight = FALSE;
-            if (Ext->PendingValid) {
-                ViogpuSubmitPendingFlush(Ext);
-            }
-            break;
-
         case VIOGPU_DESC_CURSOR_XFER:
             /* The host has the pixels; now it may be told to use them. */
-            ViogpuCheckFlushResponse(Ext, VIOGPU_CURSOR_XFER_RESP);
+            ViogpuCheckResponse(Ext->FlushBuf + VIOGPU_CURSOR_XFER_RESP, id);
             Ext->CursorTransferInFlight = FALSE;
             Ext->CursorShapeOnHost = TRUE;
             Ext->CursorUpdatePending = TRUE;
@@ -733,7 +829,22 @@ ViogpuDrain(
             break;
 
         default:
-            ViogpuLog(("unexpected used id %u\n", id));
+            if (id >= VIOGPU_DESC_SLOT && id < VIOGPU_DESC_COUNT && (id - VIOGPU_DESC_SLOT) % 2 == 0) {
+                PUCHAR slot = Ext->SlotBuf + (id - VIOGPU_DESC_SLOT) / 4 * VIOGPU_SLOT_BYTES;
+
+                if ((id - VIOGPU_DESC_SLOT) % 4 == 0) {
+                    ViogpuCheckResponse(slot + VIOGPU_TRANSFER_RESP, id);
+                } else {
+                    /* A pair is done; the batch is done when its last pair is. */
+                    ViogpuCheckResponse(slot + VIOGPU_FLUSH_RESP, id);
+                    if (Ext->FlushInFlight != 0) {
+                        Ext->FlushInFlight--;
+                    }
+                    ViogpuTrySubmitFlush(Ext);
+                }
+            } else {
+                ViogpuLog(("unexpected used id %u\n", id));
+            }
             break;
         }
     }
@@ -748,9 +859,71 @@ ViogpuDrain(
 }
 
 /*
- * IOCTL_VIOGPU_FLUSH: merge a (clipped, non-empty) rectangle into the pending
- * one and send it unless a flush is already in flight, in which case the
- * completion DPC sends it. Never waits.
+ * Add a rectangle to the pending list. It is merged into the listed
+ * rectangle whose union with it wastes the fewest pixels (pixels in the
+ * union that neither covers), if that is within VIOGPU_MERGE_SLACK or the
+ * list is full; otherwise it takes a new entry. Lock held.
+ */
+static VOID
+ViogpuAddPending(
+    PVIOGPU_DEVICE_EXTENSION Ext,
+    const VIOGPU_RECT *Rect
+    )
+{
+    LONG area = (Rect->Right - Rect->Left) * (Rect->Bottom - Rect->Top);
+    LONG bestWaste = 0;
+    ULONG best = VIOGPU_FLUSH_SLOTS;
+    VIOGPU_RECT *p;
+    ULONG i;
+
+    for (i = 0; i < Ext->NumPending; i++) {
+        LONG left;
+        LONG top;
+        LONG right;
+        LONG bottom;
+        LONG waste;
+
+        p = &Ext->Pending[i];
+        left = Rect->Left < p->Left ? Rect->Left : p->Left;
+        top = Rect->Top < p->Top ? Rect->Top : p->Top;
+        right = Rect->Right > p->Right ? Rect->Right : p->Right;
+        bottom = Rect->Bottom > p->Bottom ? Rect->Bottom : p->Bottom;
+
+        /* Negative when they overlap; the screen is small enough for a LONG. */
+        waste = (right - left) * (bottom - top) - area -
+                (p->Right - p->Left) * (p->Bottom - p->Top);
+        if (best == VIOGPU_FLUSH_SLOTS || waste < bestWaste) {
+            best = i;
+            bestWaste = waste;
+        }
+    }
+
+    if (best == VIOGPU_FLUSH_SLOTS ||
+        (bestWaste > VIOGPU_MERGE_SLACK && Ext->NumPending < VIOGPU_FLUSH_SLOTS)) {
+        Ext->Pending[Ext->NumPending] = *Rect;
+        Ext->NumPending++;
+        return;
+    }
+
+    p = &Ext->Pending[best];
+    if (Rect->Left < p->Left) {
+        p->Left = Rect->Left;
+    }
+    if (Rect->Top < p->Top) {
+        p->Top = Rect->Top;
+    }
+    if (Rect->Right > p->Right) {
+        p->Right = Rect->Right;
+    }
+    if (Rect->Bottom > p->Bottom) {
+        p->Bottom = Rect->Bottom;
+    }
+}
+
+/*
+ * IOCTL_VIOGPU_FLUSH: add a (clipped, non-empty) rectangle to the pending
+ * list and send the list, unless a batch is in flight or the hold-off is
+ * running; then the completion or the timer sends it. Never waits.
  */
 static VOID
 ViogpuQueueFlush(
@@ -761,37 +934,48 @@ ViogpuQueueFlush(
     LONG Bottom
     )
 {
+    VIOGPU_RECT rect;
     UCHAR irql;
 
+    rect.Left = Left;
+    rect.Top = Top;
+    rect.Right = Right;
+    rect.Bottom = Bottom;
+
     VideoPortAcquireSpinLock(Ext, Ext->Lock, &irql);
-
     Ext->FlushRequests++;
-    if (Ext->PendingValid) {
-        if (Left < Ext->Pending.Left) {
-            Ext->Pending.Left = Left;
-        }
-        if (Top < Ext->Pending.Top) {
-            Ext->Pending.Top = Top;
-        }
-        if (Right > Ext->Pending.Right) {
-            Ext->Pending.Right = Right;
-        }
-        if (Bottom > Ext->Pending.Bottom) {
-            Ext->Pending.Bottom = Bottom;
-        }
-    } else {
-        Ext->Pending.Left = Left;
-        Ext->Pending.Top = Top;
-        Ext->Pending.Right = Right;
-        Ext->Pending.Bottom = Bottom;
-        Ext->PendingValid = TRUE;
-    }
-
-    if (!Ext->FlushInFlight) {
-        ViogpuSubmitPendingFlush(Ext);
-    }
-
+    ViogpuAddPending(Ext, &rect);
+    ViogpuTrySubmitFlush(Ext);
     VideoPortReleaseSpinLock(Ext, Ext->Lock, irql);
+}
+
+/* IOCTL_VIOGPU_FLUSH_CONTROL: report the counters; optionally set the hold-off. */
+static VOID
+ViogpuFlushControl(
+    PVIOGPU_DEVICE_EXTENSION Ext,
+    ULONG HoldOffMs,
+    ULONG Note,
+    VIOGPU_FLUSH_STATS *Stats
+    )
+{
+    UCHAR irql;
+
+    UNREFERENCED_PARAMETER(Note);
+
+    VideoPortAcquireSpinLock(Ext, Ext->Lock, &irql);
+    if (HoldOffMs != VIOGPU_HOLDOFF_KEEP) {
+        Ext->HoldOffMs = HoldOffMs > VIOGPU_HOLDOFF_MAX_MS ? VIOGPU_HOLDOFF_MAX_MS : HoldOffMs;
+    }
+    Stats->HoldOffMs = Ext->HoldOffMs;
+    Stats->Requests = Ext->FlushRequests;
+    Stats->Submits = Ext->FlushSubmits;
+    Stats->Rects = Ext->FlushRects;
+    Stats->TimerFires = Ext->FlushTimerFires;
+    VideoPortReleaseSpinLock(Ext, Ext->Lock, irql);
+
+    ViogpuLog(("flush control: note %u, hold-off %u ms, %u requests, %u submits, %u rects, %u timer\n",
+               Note, Stats->HoldOffMs, Stats->Requests, Stats->Submits, Stats->Rects,
+               Stats->TimerFires));
 }
 
 static VOID
@@ -899,8 +1083,8 @@ ViogpuSubmitEx(
             /* Stop using the device rather than stall on every command. */
             Ext->QueuesLive = FALSE;
             Ext->ModeActive = FALSE;
-            Ext->FlushInFlight = FALSE;
-            Ext->PendingValid = FALSE;
+            Ext->FlushInFlight = 0;
+            Ext->NumPending = 0;
             Ext->CursorTransferInFlight = FALSE;
             Ext->CursorQueueInFlight = FALSE;
             ViogpuLog(("command %04x timed out\n", cmd->Type));
@@ -1295,12 +1479,12 @@ ViogpuSetMode(
     ViogpuLog(("set mode %u: %ux%u\n", Index, width, height));
 
     /*
-     * Stop new flushes. A pair already on the queue is ahead of the commands
+     * Stop new flushes. A batch already on the queue is ahead of the commands
      * below, so it still completes against the old resource.
      */
     VideoPortAcquireSpinLock(Ext, Ext->Lock, &irql);
     Ext->ModeActive = FALSE;
-    Ext->PendingValid = FALSE;
+    Ext->NumPending = 0;
     VideoPortReleaseSpinLock(Ext, Ext->Lock, irql);
 
     /* A reset (text mode, power) leaves the device needing bring-up again. */
@@ -1560,6 +1744,12 @@ ViogpuFindAdapter(
     ext->RespPa = ext->DmaPa + VIOGPU_NUM_QUEUES * VIOGPU_PAGE_SIZE + VIOGPU_RESP_OFFSET;
     ext->FlushBuf = ext->Dma + VIOGPU_NUM_QUEUES * VIOGPU_PAGE_SIZE + VIOGPU_FLUSH_OFFSET;
     ext->FlushBufPa = ext->DmaPa + VIOGPU_NUM_QUEUES * VIOGPU_PAGE_SIZE + VIOGPU_FLUSH_OFFSET;
+    ext->SlotBuf = ext->Dma + VIOGPU_SLOT_PAGE_OFFSET;
+    ext->SlotBufPa = ext->DmaPa + VIOGPU_SLOT_PAGE_OFFSET;
+    ext->HoldOffMs = VIOGPU_FLUSH_HOLDOFF_MS;
+    KeInitializeTimer(ext->HoldOffTimer);
+    KeInitializeDpc(ext->HoldOffDpc, ViogpuHoldOffDpc, ext);
+    ext->TimerReady = TRUE;
     ext->CursorBuffer = ext->Dma + VIOGPU_CURSOR_OFFSET;
     ext->CursorBufferPa = ext->DmaPa + VIOGPU_CURSOR_OFFSET;
     VideoPortZeroMemory(ext->CursorBuffer, VIOGPU_CURSOR_BYTES);
@@ -1869,6 +2059,26 @@ ViogpuStartIO(
         if (left < right && top < bottom) {
             ViogpuQueueFlush(ext, left, top, right, bottom);
         }
+        status = NO_ERROR;
+        break;
+    }
+
+    case IOCTL_VIOGPU_FLUSH_CONTROL: {
+        VIOGPU_FLUSH_CONTROL *in = RequestPacket->InputBuffer;
+        VIOGPU_FLUSH_STATS *out = RequestPacket->OutputBuffer;
+        ULONG holdOffMs;
+        ULONG note;
+
+        if (RequestPacket->InputBufferLength < sizeof(*in) ||
+            RequestPacket->OutputBufferLength < sizeof(*out)) {
+            status = ERROR_INSUFFICIENT_BUFFER;
+            break;
+        }
+        /* The IOCTL is buffered: *in and *out are the same memory. */
+        holdOffMs = in->HoldOffMs;
+        note = in->Note;
+        ViogpuFlushControl(ext, holdOffMs, note, out);
+        information = sizeof(*out);
         status = NO_ERROR;
         break;
     }

@@ -69,4 +69,30 @@ typedef struct _VIOGPU_PREFERRED_MODE {
  */
 #define VIOGPU_ESCAPE_GET_PREFERRED_MODE    0x00011001
 
+/*
+ * Flush hold-off (DESIGN.md section 8): read the flush counters and
+ * optionally change the hold-off, for measurements.
+ * Input: VIOGPU_FLUSH_CONTROL. Output: VIOGPU_FLUSH_STATS.
+ */
+#define IOCTL_VIOGPU_FLUSH_CONTROL      VIOGPU_CTL_CODE(5)
+
+#define VIOGPU_HOLDOFF_KEEP     0xFFFFFFFF  /* leave the hold-off as it is */
+#define VIOGPU_HOLDOFF_MAX_MS   100
+
+typedef struct _VIOGPU_FLUSH_CONTROL {
+    ULONG HoldOffMs;    /* 0 turns the hold-off off; VIOGPU_HOLDOFF_KEEP only reads */
+    ULONG Note;         /* written to the debug log with the counters */
+} VIOGPU_FLUSH_CONTROL;
+
+typedef struct _VIOGPU_FLUSH_STATS {
+    ULONG HoldOffMs;    /* in effect after this call */
+    ULONG Requests;     /* IOCTL_VIOGPU_FLUSH calls with a non-empty rectangle */
+    ULONG Submits;      /* batches put on the control queue (one kick each) */
+    ULONG Rects;        /* rectangles in those batches */
+    ULONG TimerFires;   /* hold-off timer expiries */
+} VIOGPU_FLUSH_STATS;
+
+/* The same for user mode, through ExtEscape, with the same two structures. */
+#define VIOGPU_ESCAPE_FLUSH_CONTROL         0x00011002
+
 #endif /* VIOGPU_IOCTL_H */
