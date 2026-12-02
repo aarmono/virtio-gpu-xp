@@ -15,9 +15,16 @@
  * Off-screen YUY2, UYVY and YV12 surfaces can live in the heap too, and DdBlt
  * converts them to the primary's format (BT.601, nearest-neighbour scaling)
  * in one pass straight into the destination (12.9 step 3).
+ *
+ * The 1:1 source-keyed copy and the 1:1 YUV conversion have SSE2 versions,
+ * used when the system has enabled SSE2 and the blit is large enough to pay
+ * for saving the FPU state around them (12.12), except under QEMU's TCG,
+ * where they lose and start off. They give the same pixels
+ * as the scalar routines, which stay as the fallback and the reference.
  */
 
 #include "driver.h"
+#include <emmintrin.h>
 
 /*
  * Free builds: omit frame pointers here, which gives the blit and conversion
@@ -44,6 +51,170 @@
 
 static const DWORD gadwFourCC[] = { FOURCC_YUY2, FOURCC_UYVY, FOURCC_YV12 };
 #define NUM_FOURCC (sizeof(gadwFourCC) / sizeof(gadwFourCC[0]))
+
+/* ---- SSE2 availability and the FPU state (DESIGN.md 12.12) --------------- */
+
+/*
+ * KUSER_SHARED_DATA.ProcessorFeatures, at its fixed kernel address on x86.
+ * XP sets PF_XMMI64_INSTRUCTIONS_AVAILABLE only if the processor has both
+ * FXSR and SSE2, that is, only if the kernel saves XMM state.
+ */
+#define VIOGPU_PROCESSOR_FEATURES               ((volatile const UCHAR *)0xFFDF0274)
+#define VIOGPU_PF_XMMI64_INSTRUCTIONS_AVAILABLE 10
+
+/* Blits of fewer pixels than this stay scalar by default; see 12.12. */
+#define SIMD_MIN_PIXELS 256
+
+static BOOL gbSse2;
+static BOOL gbTcg;
+
+/*
+ * QEMU's software emulation (TCG) reports "TCGTCGTCGTCG" in CPUID leaf
+ * 0x40000000. It emulates SSE2 slowly enough that the SSE2 conversion loses
+ * there (12.12), so the routines start off under it; the escape can still
+ * turn them on. Without a hypervisor the leaf returns another leaf's data or
+ * zeros, neither of which matches.
+ */
+static BOOL
+bIsTcg(
+    VOID
+    )
+{
+    ULONG ulEbx;
+    ULONG ulEcx;
+    ULONG ulEdx;
+
+    __asm {
+        push ebx
+        mov eax, 0x40000000
+        xor ecx, ecx
+        cpuid
+        mov ulEbx, ebx
+        mov ulEcx, ecx
+        mov ulEdx, edx
+        pop ebx
+    }
+    return ulEbx == VIOGPU_FOURCC('T', 'C', 'G', 'T') &&
+           ulEcx == VIOGPU_FOURCC('C', 'G', 'T', 'C') &&
+           ulEdx == VIOGPU_FOURCC('G', 'T', 'C', 'G');
+}
+
+VOID
+vInitSimd(
+    VOID
+    )
+{
+    gbSse2 = VIOGPU_PROCESSOR_FEATURES[VIOGPU_PF_XMMI64_INSTRUCTIONS_AVAILABLE] != 0;
+    gbTcg = bIsTcg();
+    LOG(("simd: %s\n", gbTcg ? "running under TCG, SSE2 routines start off" : "not TCG"));
+#if DBG
+    {
+        ULONG ulEdx;
+        ULONG ulCr4;
+
+        __asm {
+            push ebx
+            mov eax, 1
+            cpuid
+            mov ulEdx, edx
+            pop ebx
+            _emit 0x0F                  /* mov eax, cr4, which the inline assembler lacks */
+            _emit 0x20
+            _emit 0xE0
+            mov ulCr4, eax
+        }
+        LOG(("simd: SSE2 %s; CPUID.1 EDX %08x (SSE2 %u, FXSR %u), CR4 %08x (OSFXSR %u)\n",
+             gbSse2 ? "available" : "not available", ulEdx, (ulEdx >> 26) & 1, (ulEdx >> 24) & 1,
+             ulCr4, (ulCr4 >> 9) & 1));
+    }
+#endif
+}
+
+/* The FPU save buffer. Without it every blit stays scalar. */
+VOID
+vEnableSimd(
+    PPDEV ppdev
+    )
+{
+    ULONG cj;
+
+    ppdev->ulSimdMinPixels = SIMD_MIN_PIXELS;
+    if (!gbSse2) {
+        return;
+    }
+    cj = EngSaveFloatingPointState(NULL, 0);
+    if (cj != 0) {
+        ppdev->pvFloatSave = EngAllocMem(FL_ZERO_MEMORY, cj, ALLOC_TAG);
+        if (ppdev->pvFloatSave != NULL) {
+            ppdev->cjFloatSave = cj;
+            ppdev->bSimd = !gbTcg;
+        }
+    }
+    LOG(("simd: FPU save buffer %u bytes, SSE2 routines %s\n", cj, ppdev->bSimd ? "on" : "off"));
+}
+
+VOID
+vDisableSimd(
+    PPDEV ppdev
+    )
+{
+    if (ppdev->pvFloatSave != NULL) {
+        EngFreeMem(ppdev->pvFloatSave);
+        ppdev->pvFloatSave = NULL;
+    }
+    ppdev->bSimd = FALSE;
+}
+
+/* VIOGPU_ESCAPE_SIMD_CONTROL: switch the SSE2 routines for measurements. */
+VOID
+vSimdControl(
+    PPDEV ppdev,
+    const VIOGPU_SIMD_CONTROL *pControl,
+    VIOGPU_SIMD_STATE *pState
+    )
+{
+    if (pControl->Enable != VIOGPU_SIMD_KEEP) {
+        ppdev->bSimd = pControl->Enable != 0 && ppdev->pvFloatSave != NULL;
+    }
+    if (pControl->MinPixels != VIOGPU_SIMD_KEEP) {
+        ppdev->ulSimdMinPixels = pControl->MinPixels;
+    }
+    pState->Available = ppdev->pvFloatSave != NULL;
+    pState->Enabled = ppdev->bSimd;
+    pState->MinPixels = ppdev->ulSimdMinPixels;
+    pState->SimdBlits = ppdev->cSimdBlits;
+    pState->SaveBytes = ppdev->cjFloatSave;
+    pState->Tcg = gbTcg;
+}
+
+/*
+ * Make the SSE2 registers usable for a blit of cPixels, or return FALSE to
+ * stay scalar. On XP, at passive level, this saves the x87 control word and
+ * MXCSR and takes the unit over from any other thread (saving its whole
+ * state); the caller's own registers are volatile across the system call.
+ * Every TRUE must be followed by vSimdEnd in the same call.
+ */
+static BOOL
+bSimdBegin(
+    PPDEV ppdev,
+    ULONG cPixels
+    )
+{
+    if (!ppdev->bSimd || cPixels < ppdev->ulSimdMinPixels ||
+        !EngSaveFloatingPointState(ppdev->pvFloatSave, ppdev->cjFloatSave)) {
+        return FALSE;
+    }
+    ppdev->cSimdBlits++;
+    return TRUE;
+}
+
+static VOID
+vSimdEnd(
+    PPDEV ppdev
+    )
+{
+    EngRestoreFloatingPointState(ppdev->pvFloatSave);
+}
 
 /* What DdBlt knows how to read or write. */
 #define FMT_OTHER   0
@@ -644,6 +815,137 @@ vYuvRow1(
 }
 
 /*
+ * The BT.601 coefficients above as 16-bit pairs for pmaddwd. Luma is paired
+ * with 1 to fold in the rounding term: (y - 16, 1) . (298, 128). Chroma
+ * pairs are (u - 128, v - 128).
+ */
+static const __declspec(align(16)) SHORT gasLumaK[8]  = { 298, 128, 298, 128, 298, 128, 298, 128 };
+static const __declspec(align(16)) SHORT gasRedK[8]   = { 0, 409, 0, 409, 0, 409, 0, 409 };
+static const __declspec(align(16)) SHORT gasGreenK[8] = { -100, -208, -100, -208, -100, -208, -100, -208 };
+static const __declspec(align(16)) SHORT gasBlueK[8]  = { 516, 0, 516, 0, 516, 0, 516, 0 };
+
+/*
+ * Eight pixels with SSE2, in the scalar code's integers so that the result
+ * is identical: xY holds eight luma samples and xUV the four chroma pairs
+ * (u0 v0 u1 v1 ...), all as 16-bit words. Sums reach 17 bits, so they are
+ * formed in 32 bits with pmaddwd, shifted, and packed back with saturation:
+ * packuswb's clamp to 0..255 is the clamp table's. Pixels are stored
+ * unaligned, as X8R8G8B8 with X 0.
+ */
+static __forceinline VOID
+vYuv8Sse2(
+    PULONG pulDst,
+    __m128i xY,
+    __m128i xUV
+    )
+{
+    const __m128i xZero = _mm_setzero_si128();
+    __m128i xLumaLo;
+    __m128i xLumaHi;
+    __m128i xC;
+    __m128i xR;
+    __m128i xG;
+    __m128i xB;
+    __m128i xBR;
+    __m128i xG0;
+    __m128i xBG;
+    __m128i xRX;
+
+    xY = _mm_sub_epi16(xY, _mm_set1_epi16(16));
+    xUV = _mm_sub_epi16(xUV, _mm_set1_epi16(128));
+    xLumaLo = _mm_madd_epi16(_mm_unpacklo_epi16(xY, _mm_set1_epi16(1)), *(const __m128i *)gasLumaK);
+    xLumaHi = _mm_madd_epi16(_mm_unpackhi_epi16(xY, _mm_set1_epi16(1)), *(const __m128i *)gasLumaK);
+
+    /* Each pair's chroma term goes to both of its pixels. */
+#define YUV8_CHANNEL(xOut, pasK)                                                                    \
+    xC = _mm_madd_epi16(xUV, *(const __m128i *)(pasK));                                             \
+    (xOut) = _mm_packs_epi32(                                                                       \
+        _mm_srai_epi32(_mm_add_epi32(xLumaLo, _mm_shuffle_epi32(xC, _MM_SHUFFLE(1, 1, 0, 0))), 8), \
+        _mm_srai_epi32(_mm_add_epi32(xLumaHi, _mm_shuffle_epi32(xC, _MM_SHUFFLE(3, 3, 2, 2))), 8))
+
+    YUV8_CHANNEL(xR, gasRedK);
+    YUV8_CHANNEL(xG, gasGreenK);
+    YUV8_CHANNEL(xB, gasBlueK);
+#undef YUV8_CHANNEL
+
+    /* Bytes B0..B7 R0..R7 and G0..G7 0.., then interleaved into B G R 0 per pixel. */
+    xBR = _mm_packus_epi16(xB, xR);
+    xG0 = _mm_packus_epi16(xG, xZero);
+    xBG = _mm_unpacklo_epi8(xBR, xG0);
+    xRX = _mm_unpackhi_epi8(xBR, xG0);
+    _mm_storeu_si128((__m128i *)pulDst, _mm_unpacklo_epi16(xBG, xRX));
+    _mm_storeu_si128((__m128i *)(pulDst + 4), _mm_unpackhi_epi16(xBG, xRX));
+}
+
+/*
+ * vYuvRow1 with SSE2: a single pixel first if the row starts in the middle
+ * of a pair, then eight pixels a step, then the rest scalar. ulFormat is a
+ * constant at each call, so each layout gets its own loop. Every load stays
+ * within the pixels converted.
+ */
+static __forceinline VOID
+vYuvRow1Sse2(
+    PULONG pulDst,
+    LONG cx,
+    const BYTE *pjY,
+    const BYTE *pjU,
+    const BYTE *pjV,
+    ULONG ulSrcX,
+    const ULONG ulFormat
+    )
+{
+    const LONG cjY = ulFormat == FMT_YV12 ? 1 : 2;
+    const LONG cjC = ulFormat == FMT_YV12 ? 1 : 4;
+    LONG cx8;
+
+    if ((ulSrcX & 1) != 0 && cx > 0) {
+        vYuvRow1(pulDst, 1, pjY, pjU, pjV, ulSrcX, cjY, cjC);
+        pulDst++;
+        ulSrcX++;
+        cx--;
+    }
+
+    cx8 = cx & ~7L;
+    if (cx8 != 0) {
+        PULONG pulOut = pulDst;
+        PULONG pulEnd = pulDst + cx8;
+
+        if (ulFormat == FMT_YV12) {
+            const __m128i xZero = _mm_setzero_si128();
+            const BYTE *pjYx = pjY + ulSrcX;
+            const BYTE *pjUx = pjU + ulSrcX / 2;
+            const BYTE *pjVx = pjV + ulSrcX / 2;
+
+            for (; pulOut < pulEnd; pulOut += 8, pjYx += 8, pjUx += 4, pjVx += 4) {
+                __m128i xUV = _mm_unpacklo_epi8(_mm_cvtsi32_si128(*(const int *)pjUx),
+                                                _mm_cvtsi32_si128(*(const int *)pjVx));
+
+                vYuv8Sse2(pulOut, _mm_unpacklo_epi8(_mm_loadl_epi64((const __m128i *)pjYx), xZero),
+                          _mm_unpacklo_epi8(xUV, xZero));
+            }
+        } else {
+            /* Packed: a row starts at the luma pointer for YUY2 and at the U pointer for UYVY. */
+            const __m128i xLowBytes = _mm_set1_epi16(0x00FF);
+            const BYTE *pjIn = (ulFormat == FMT_UYVY ? pjU : pjY) + ulSrcX * 2;
+
+            for (; pulOut < pulEnd; pulOut += 8, pjIn += 16) {
+                __m128i xIn = _mm_loadu_si128((const __m128i *)pjIn);
+
+                if (ulFormat == FMT_YUY2) {
+                    vYuv8Sse2(pulOut, _mm_and_si128(xIn, xLowBytes), _mm_srli_epi16(xIn, 8));
+                } else {
+                    vYuv8Sse2(pulOut, _mm_srli_epi16(xIn, 8), _mm_and_si128(xIn, xLowBytes));
+                }
+            }
+        }
+    }
+
+    if (cx > cx8) {
+        vYuvRow1(pulDst + cx8, cx - cx8, pjY, pjU, pjV, ulSrcX + cx8, cjY, cjC);
+    }
+}
+
+/*
  * Convert a YUV rectangle to 32bpp RGB, stretching or shrinking with
  * nearest-neighbour sampling. Source and destination never overlap: they
  * are in different formats, so they are different surfaces.
@@ -654,6 +956,9 @@ vYuvRow1(
  * and when stretching horizontally the source span is converted once into
  * a buffer and the destination sampled from that. Shrinking converts each
  * destination pixel directly, which is fewer conversions.
+ *
+ * With bSimd (the FPU state saved by the caller) the 1:1 conversions, into
+ * the destination or the span buffer, use SSE2.
  */
 static VOID
 vConvertYuv(
@@ -661,7 +966,8 @@ vConvertYuv(
     LONG lDst,
     const RECTL *prclDst,
     const DDSURF *pSrc,
-    const RECTL *prclSrc
+    const RECTL *prclSrc,
+    BOOL bSimd
     )
 {
     LONG cxDst = prclDst->right - prclDst->left;
@@ -724,7 +1030,22 @@ vConvertYuv(
             /* 1:1 into the span buffer, or straight into the destination. */
             PULONG pulOut = pulSpan != NULL ? pulSpan : (PULONG)pjDst;
 
-            if (ulChromaShift == 0) {
+            if (bSimd) {
+                switch (pSrc->ulFormat) {
+                case FMT_YUY2:
+                    vYuvRow1Sse2(pulOut, cxSrc, pjY + lOffY, pjU + lOffC, pjV + lOffC, prclSrc->left,
+                                 FMT_YUY2);
+                    break;
+                case FMT_UYVY:
+                    vYuvRow1Sse2(pulOut, cxSrc, pjY + lOffY, pjU + lOffC, pjV + lOffC, prclSrc->left,
+                                 FMT_UYVY);
+                    break;
+                default:
+                    vYuvRow1Sse2(pulOut, cxSrc, pjY + lOffY, pjU + lOffC, pjV + lOffC, prclSrc->left,
+                                 FMT_YV12);
+                    break;
+                }
+            } else if (ulChromaShift == 0) {
                 vYuvRow1(pulOut, cxSrc, pjY + lOffY, pjU + lOffC, pjV + lOffC, prclSrc->left, 2, 4);
             } else {
                 vYuvRow1(pulOut, cxSrc, pjY + lOffY, pjU + lOffC, pjV + lOffC, prclSrc->left, 1, 1);
@@ -783,6 +1104,67 @@ vCopyKey(
 
             if (((ul ^ ulKey) & VIOGPU_RGB_MASK) != 0) {
                 *pulDst = ul;
+            }
+        }
+    }
+}
+
+/*
+ * vCopyKey with SSE2, four pixels a step: single pixels until the
+ * destination is 16-byte aligned, then compare four source pixels with the
+ * key at once. A step with no key pixel stores the source; one with only key
+ * pixels writes nothing; a mixed step blends with the destination. Sprites
+ * mostly have long runs of one or the other, which the first two cases make
+ * cheaper than a pixel-by-pixel blend.
+ */
+static VOID
+vCopyKeySse2(
+    PBYTE pjDst,
+    LONG lDst,
+    const RECTL *prclDst,
+    PBYTE pjSrc,
+    LONG lSrc,
+    const RECTL *prclSrc,
+    ULONG ulKey
+    )
+{
+    LONG cx = prclDst->right - prclDst->left;
+    __m128i xMask = _mm_set1_epi32(VIOGPU_RGB_MASK);
+    __m128i xKey;
+    LONG y;
+
+    ulKey &= VIOGPU_RGB_MASK;
+    xKey = _mm_set1_epi32((int)ulKey);
+    pjDst += prclDst->top * lDst + prclDst->left * 4;
+    pjSrc += prclSrc->top * lSrc + prclSrc->left * 4;
+
+    for (y = prclDst->top; y < prclDst->bottom; y++, pjDst += lDst, pjSrc += lSrc) {
+        PULONG pulDst = (PULONG)pjDst;
+        PULONG pulSrc = (PULONG)pjSrc;
+        PULONG pulEnd = pulSrc + cx;
+
+        for (; pulSrc < pulEnd && ((ULONG_PTR)pulDst & 15) != 0; pulSrc++, pulDst++) {
+            if (((*pulSrc ^ ulKey) & VIOGPU_RGB_MASK) != 0) {
+                *pulDst = *pulSrc;
+            }
+        }
+        for (; pulEnd - pulSrc >= 4; pulSrc += 4, pulDst += 4) {
+            __m128i xSrc = _mm_loadu_si128((const __m128i *)pulSrc);
+            __m128i xIsKey = _mm_cmpeq_epi32(_mm_and_si128(xSrc, xMask), xKey);
+            int iKey = _mm_movemask_epi8(xIsKey);
+
+            if (iKey == 0) {
+                _mm_store_si128((__m128i *)pulDst, xSrc);
+            } else if (iKey != 0xFFFF) {
+                __m128i xDst = _mm_load_si128((const __m128i *)pulDst);
+
+                _mm_store_si128((__m128i *)pulDst,
+                                _mm_or_si128(_mm_and_si128(xIsKey, xDst), _mm_andnot_si128(xIsKey, xSrc)));
+            }
+        }
+        for (; pulSrc < pulEnd; pulSrc++, pulDst++) {
+            if (((*pulSrc ^ ulKey) & VIOGPU_RGB_MASK) != 0) {
+                *pulDst = *pulSrc;
             }
         }
     }
@@ -916,15 +1298,31 @@ DdBlt(
                 vStretch(dst.pjBits, dst.lPitch, &rclDst, src.pjBits, src.lPitch, &rclSrc,
                          bKey, ulKey);
             } else if (bKey) {
-                vCopyKey(dst.pjBits, dst.lPitch, &rclDst, src.pjBits, src.lPitch, &rclSrc, ulKey);
+                if (bSimdBegin(ppdev, (ULONG)(rclDst.right - rclDst.left) *
+                                      (ULONG)(rclDst.bottom - rclDst.top))) {
+                    vCopyKeySse2(dst.pjBits, dst.lPitch, &rclDst, src.pjBits, src.lPitch, &rclSrc,
+                                 ulKey);
+                    vSimdEnd(ppdev);
+                } else {
+                    vCopyKey(dst.pjBits, dst.lPitch, &rclDst, src.pjBits, src.lPitch, &rclSrc, ulKey);
+                }
             } else {
                 vCopy(dst.pjBits, dst.lPitch, &rclDst, src.pjBits, src.lPitch, &rclSrc, 4);
             }
         } else if (bKey) {
             goto Unsupported;           /* keys are only compared in RGB */
         } else if (FMT_IS_YUV(src.ulFormat) && dst.ulFormat == FMT_RGB32) {
+            /* SSE2 converts 1:1 spans, which only happens when not shrinking horizontally. */
+            LONG cxSrc = rclSrc.right - rclSrc.left;
+            LONG cyRows = min(rclSrc.bottom - rclSrc.top, rclDst.bottom - rclDst.top);
+            BOOL bSimd = rclDst.right - rclDst.left >= cxSrc &&
+                         bSimdBegin(ppdev, (ULONG)cxSrc * (ULONG)cyRows);
+
             vInitYuvTables();
-            vConvertYuv(dst.pjBits, dst.lPitch, &rclDst, &src, &rclSrc);
+            vConvertYuv(dst.pjBits, dst.lPitch, &rclDst, &src, &rclSrc, bSimd);
+            if (bSimd) {
+                vSimdEnd(ppdev);
+            }
         } else if (src.ulFormat != dst.ulFormat || !bSameSize ||
                    !bCopyYuv(&dst, &rclDst, &src, &rclSrc)) {
             goto Unsupported;

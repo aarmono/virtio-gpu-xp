@@ -31,6 +31,11 @@
  * pixel: 1:1, shrunk and stretched blits to the primary, a partial lock and
  * a YUV to YUV copy. It then times whole-frame conversions.
  *
+ * "ddtest simd" checks the driver's SSE2 routines (DESIGN.md 12.12) with
+ * them forced on for every size, keyed blits and YUV conversions at odd
+ * positions and widths, then times each against the scalar routine in the
+ * same boot, switching between them with an escape.
+ *
  * "ddtest source" shows a screen-sized video-memory surface by moving the
  * miniport's transfer source to it, then moves it back (DESIGN.md 12.4).
  */
@@ -1167,6 +1172,334 @@ Yuv(
     return 0;
 }
 
+/* ---- "ddtest simd": the SSE2 blit routines (DESIGN.md 12.12) ------------- */
+
+#define SIMD_KEY_FRAMES     600
+#define SIMD_SMALL_FRAMES   6000    /* small keyed blits, to see what the FPU save costs */
+#define SIMD_YUV_FRAMES     100
+
+/* Read the driver's SIMD state, setting what is not VIOGPU_SIMD_KEEP. */
+static BOOL
+SimdControl(
+    ULONG enable,
+    ULONG minPixels,
+    VIOGPU_SIMD_STATE *state
+    )
+{
+    VIOGPU_SIMD_CONTROL control;
+    HDC dc = GetDC(NULL);
+    int result;
+
+    control.Enable = enable;
+    control.MinPixels = minPixels;
+    result = ExtEscape(dc, VIOGPU_ESCAPE_SIMD_CONTROL, sizeof(control), (LPCSTR)&control,
+                       sizeof(*state), (LPSTR)state);
+    ReleaseDC(NULL, dc);
+    return result > 0;
+}
+
+/* Is pixel (x, y) of the mixed sprite the key? Irregular, so 4-pixel groups are mixed. */
+static BOOL
+MixedIsKey(
+    int x,
+    int y
+    )
+{
+    return ((x * 7 + y * 3) % 5) < 2;
+}
+
+static BOOL
+DrawMixedKeySource(
+    LPDIRECTDRAWSURFACE7 surface
+    )
+{
+    LONG pitch;
+    BYTE *bits = LockAll(surface, &pitch);
+    int x;
+    int y;
+
+    if (bits == NULL) {
+        return FALSE;
+    }
+    for (y = 0; y < BLIT_HEIGHT; y++) {
+        DWORD *row = (DWORD *)(bits + y * pitch);
+
+        for (x = 0; x < BLIT_WIDTH; x++) {
+            /* The X byte differs from the key's: only R, G and B are compared. */
+            row[x] = MixedIsKey(x, y) ? (COLOR_KEY | 0x5A000000) : (DWORD)(0x00010203 * (x + y));
+        }
+    }
+    IDirectDrawSurface7_Unlock(surface, NULL);
+    return TRUE;
+}
+
+/*
+ * A keyed blit of src from source to dest on the primary, checked pixel by
+ * pixel against what was there before. Returns the number of wrong pixels,
+ * or -1 if something could not be read or the blit failed.
+ */
+static int
+KeyBlitAndCheck(
+    LPDIRECTDRAWSURFACE7 primary,
+    LPDIRECTDRAWSURFACE7 source,
+    const RECT *dest,
+    const RECT *src
+    )
+{
+    int width = dest->right - dest->left;
+    int height = dest->bottom - dest->top;
+    DWORD *before = (DWORD *)malloc(width * height * 4);
+    DDSURFACEDESC2 desc;
+    int wrong = -1;
+    int x;
+    int y;
+
+    if (before == NULL) {
+        return -1;
+    }
+    ZeroMemory(&desc, sizeof(desc));
+    desc.dwSize = sizeof(desc);
+    if (SUCCEEDED(IDirectDrawSurface7_Lock(primary, (RECT *)dest, &desc,
+                                           DDLOCK_WAIT | DDLOCK_READONLY | DDLOCK_SURFACEMEMORYPTR, NULL))) {
+        for (y = 0; y < height; y++) {
+            CopyMemory(before + y * width, (BYTE *)desc.lpSurface + y * desc.lPitch, width * 4);
+        }
+        IDirectDrawSurface7_Unlock(primary, (RECT *)dest);
+
+        if (SUCCEEDED(IDirectDrawSurface7_Blt(primary, (RECT *)dest, source, (RECT *)src,
+                                              DDBLT_WAIT | DDBLT_KEYSRC, NULL))) {
+            DDSURFACEDESC2 srcDesc;
+
+            ZeroMemory(&desc, sizeof(desc));
+            desc.dwSize = sizeof(desc);
+            ZeroMemory(&srcDesc, sizeof(srcDesc));
+            srcDesc.dwSize = sizeof(srcDesc);
+            if (SUCCEEDED(IDirectDrawSurface7_Lock(primary, (RECT *)dest, &desc,
+                                                   DDLOCK_WAIT | DDLOCK_READONLY | DDLOCK_SURFACEMEMORYPTR,
+                                                   NULL))) {
+                if (SUCCEEDED(IDirectDrawSurface7_Lock(source, (RECT *)src, &srcDesc,
+                                                       DDLOCK_WAIT | DDLOCK_READONLY |
+                                                       DDLOCK_SURFACEMEMORYPTR, NULL))) {
+                    wrong = 0;
+                    for (y = 0; y < height; y++) {
+                        const DWORD *s = (const DWORD *)((BYTE *)srcDesc.lpSurface + y * srcDesc.lPitch);
+                        const DWORD *d = (const DWORD *)((BYTE *)desc.lpSurface + y * desc.lPitch);
+
+                        for (x = 0; x < width; x++) {
+                            DWORD expected = (s[x] & 0x00FFFFFF) == COLOR_KEY ? before[y * width + x] : s[x];
+
+                            if ((d[x] & 0x00FFFFFF) != (expected & 0x00FFFFFF)) {
+                                wrong++;
+                            }
+                        }
+                    }
+                    IDirectDrawSurface7_Unlock(source, (RECT *)src);
+                }
+                IDirectDrawSurface7_Unlock(primary, (RECT *)dest);
+            }
+        }
+    }
+    free(before);
+    return wrong;
+}
+
+typedef struct _SIMD_TIMING {
+    const char *name;
+    int frames;
+    DWORD ms[2][2];         /* [pass][0 scalar, 1 SSE2] */
+} SIMD_TIMING;
+
+/*
+ * Correctness first, with the SSE2 routines forced on for every size: keyed
+ * blits at aligned and odd positions and widths, and the YUV checks of
+ * "ddtest yuv" for each format (1:1 from an odd corner, shrunk, stretched).
+ * Then each workload timed scalar and SSE2 alternately, twice over, in one
+ * boot. Everything is noted first and printed at the end.
+ */
+static int
+Simd(
+    LPDIRECTDRAW7 dd,
+    LPDIRECTDRAWSURFACE7 primary
+    )
+{
+    static const DWORD formats[] = { FOURCC_YUY2, FOURCC_UYVY, FOURCC_YV12 };
+    RECT keyWhole = { 0, 0, BLIT_WIDTH, BLIT_HEIGHT };
+    RECT keyDest = { 660, 60, 660 + BLIT_WIDTH, 60 + BLIT_HEIGHT };
+    RECT keyOddSrc = { 1, 1, 318, 240 };            /* 317 wide: head, groups and tail */
+    RECT keyOddDest = { 661, 61, 978, 300 };
+    RECT keyNarrowSrc = { 5, 0, 8, 10 };            /* 3 wide: scalar only */
+    RECT keyNarrowDest = { 1001, 60, 1004, 70 };
+    RECT yuvWhole = { 0, 0, YUV_WIDTH, YUV_HEIGHT };
+    RECT yuvOddSrc = { 1, 1, 321, 241 };
+    RECT yuvOddDest = { 40, 320, 360, 560 };
+    RECT yuvShortSrc = { 3, 0, 14, 4 };             /* 11 wide: odd head, one step, tail */
+    RECT yuvShortDest = { 400, 320, 411, 324 };
+    RECT yuvShrinkDest = { 40, 320, 540, 653 };
+    RECT yuvStretchSrc = { 100, 50, 420, 290 };
+    RECT yuvStretchDest = { 40, 320, 600, 740 };
+    RECT yuvStretchDest2 = { 40, 320, 40 + YUV_WIDTH * 3 / 2, 320 + YUV_HEIGHT * 3 / 2 };
+    SIMD_TIMING timings[8];
+    int numTimings = 0;
+    VIOGPU_SIMD_STATE original;
+    VIOGPU_SIMD_STATE state;
+    LPDIRECTDRAWSURFACE7 sprite;
+    LPDIRECTDRAWSURFACE7 mixed;
+    LPDIRECTDRAWSURFACE7 yuv[3];
+    DDCOLORKEY key;
+    DDSURFACEDESC2 screen;
+    int f;
+    int t;
+    int pass;
+    int simd;
+    int i;
+
+    InitClamp();
+    g_yuvReport[0] = '\0';
+
+    if (!SimdControl(VIOGPU_SIMD_KEEP, VIOGPU_SIMD_KEEP, &original)) {
+        Report("simd: the driver does not support the SIMD control escape\n");
+        return 1;
+    }
+    YuvNote("simd: SSE2 %s, %s%s, from %lu pixels; FPU save buffer %lu bytes; %lu SSE2 blits so far\n",
+            original.Available ? "available" : "not available", original.Enabled ? "on" : "off",
+            original.Tcg ? " (TCG)" : "", original.MinPixels, original.SaveBytes, original.SimdBlits);
+    if (!original.Available) {
+        Report("%s", g_yuvReport);
+        return 1;
+    }
+
+    ZeroMemory(&screen, sizeof(screen));
+    screen.dwSize = sizeof(screen);
+    IDirectDrawSurface7_GetSurfaceDesc(primary, &screen);
+    if (screen.dwWidth < 1300 || screen.dwHeight < 800) {
+        Report("simd: the screen is %lux%lu; use at least 1300x800\n", screen.dwWidth, screen.dwHeight);
+        return 1;
+    }
+
+    sprite = CreateOffscreen(dd, BLIT_WIDTH, BLIT_HEIGHT, 0, DDSCAPS_VIDEOMEMORY);
+    mixed = CreateOffscreen(dd, BLIT_WIDTH, BLIT_HEIGHT, 0, DDSCAPS_VIDEOMEMORY);
+    if (sprite == NULL || mixed == NULL || !DrawKeyedSource(sprite) || !DrawMixedKeySource(mixed)) {
+        Report("simd: could not set up the keyed sources in video memory\n");
+        return 1;
+    }
+    key.dwColorSpaceLowValue = COLOR_KEY;
+    key.dwColorSpaceHighValue = COLOR_KEY;
+    IDirectDrawSurface7_SetColorKey(sprite, DDCKEY_SRCBLT, &key);
+    IDirectDrawSurface7_SetColorKey(mixed, DDCKEY_SRCBLT, &key);
+    for (f = 0; f < 3; f++) {
+        yuv[f] = CreateOffscreen(dd, YUV_WIDTH, YUV_HEIGHT, formats[f], DDSCAPS_VIDEOMEMORY);
+        if (yuv[f] == NULL || !FillYuv(yuv[f], formats[f])) {
+            Report("simd: could not set up a %.4s surface\n", (const char *)&formats[f]);
+            return 1;
+        }
+    }
+
+    /* Correctness, SSE2 on for every size; then scalar for comparison. */
+    for (simd = 1; simd >= 0; simd--) {
+        SimdControl(simd, 0, &state);
+        YuvNote("checks, %s:\n", simd ? "SSE2 for every size" : "scalar");
+        YuvNote("  key sprite whole %d, odd %d, narrow %d; mixed whole %d, odd %d wrong\n",
+                KeyBlitAndCheck(primary, sprite, &keyDest, &keyWhole),
+                KeyBlitAndCheck(primary, sprite, &keyOddDest, &keyOddSrc),
+                KeyBlitAndCheck(primary, sprite, &keyNarrowDest, &keyNarrowSrc),
+                KeyBlitAndCheck(primary, mixed, &keyDest, &keyWhole),
+                KeyBlitAndCheck(primary, mixed, &keyOddDest, &keyOddSrc));
+        for (f = 0; f < 3; f++) {
+            YuvNote("  %.4s:\n", (const char *)&formats[f]);
+            YuvBlitAndCheck(primary, yuv[f], formats[f], "1:1 from (1,1)", &yuvOddDest, &yuvOddSrc);
+            YuvBlitAndCheck(primary, yuv[f], formats[f], "1:1 11x4 from (3,0)", &yuvShortDest, &yuvShortSrc);
+            YuvBlitAndCheck(primary, yuv[f], formats[f], "shrunk to 500x333", &yuvShrinkDest, &yuvWhole);
+            YuvBlitAndCheck(primary, yuv[f], formats[f], "320x240 to 560x420", &yuvStretchDest,
+                            &yuvStretchSrc);
+        }
+    }
+
+    /* Timings: each workload scalar, then SSE2 (default threshold, or 0 for the small ones), twice. */
+    ZeroMemory(timings, sizeof(timings));
+    timings[0].name = "key sprite 320x240";
+    timings[1].name = "key mixed 320x240";
+    timings[2].name = "key 8x8, SSE2 from 0";
+    timings[3].name = "key 24x24, SSE2 from 0";
+    timings[4].name = "YUY2 1:1 720x480";
+    timings[5].name = "YUY2 to 1080x720";
+    timings[6].name = "YV12 1:1 720x480";
+    timings[7].name = "YV12 to 1080x720";
+    numTimings = 8;
+
+    for (pass = 0; pass < 2; pass++) {
+        for (t = 0; t < numTimings; t++) {
+            for (simd = 0; simd < 2; simd++) {
+                LPDIRECTDRAWSURFACE7 source = t == 1 ? mixed : t < 4 ? sprite : t < 6 ? yuv[0] : yuv[2];
+                const RECT *dest = t < 4 ? &keyDest : (t & 1) ? &yuvStretchDest2 : &yuvOddDest;
+                const RECT *src = t < 4 ? &keyWhole : &yuvWhole;
+                RECT yuv11 = { 40, 320, 40 + YUV_WIDTH, 320 + YUV_HEIGHT };
+                DWORD flags = DDBLT_WAIT | (t < 4 ? DDBLT_KEYSRC : 0);
+                DWORD started;
+
+                if (t >= 4 && !(t & 1)) {
+                    dest = &yuv11;
+                }
+                if (t == 2 || t == 3) {
+                    int size = t == 2 ? 8 : 24;
+                    RECT smallSrc = { 0, 0, size, size };
+                    RECT smallDest = { keyDest.left, keyDest.top, keyDest.left + size, keyDest.top + size };
+
+                    SimdControl(simd, 0, &state);
+                    timings[t].frames = SIMD_SMALL_FRAMES;
+                    Sleep(200);
+                    started = GetTickCount();
+                    for (i = 0; i < SIMD_SMALL_FRAMES; i++) {
+                        if (FAILED(IDirectDrawSurface7_Blt(primary, &smallDest, source, &smallSrc, flags,
+                                                           NULL))) {
+                            break;
+                        }
+                    }
+                } else {
+                    SimdControl(simd, original.MinPixels, &state);
+                    timings[t].frames = t < 4 ? SIMD_KEY_FRAMES : SIMD_YUV_FRAMES;
+                    Sleep(200);
+                    started = GetTickCount();
+                    for (i = 0; i < timings[t].frames; i++) {
+                        if (FAILED(IDirectDrawSurface7_Blt(primary, (RECT *)dest, source, (RECT *)src, flags,
+                                                           NULL))) {
+                            break;
+                        }
+                    }
+                }
+                timings[t].ms[pass][simd] = GetTickCount() - started;
+                if (i < timings[t].frames) {
+                    YuvNote("  %s: Blt failed after %d frames\n", timings[t].name, i);
+                }
+            }
+        }
+    }
+
+    SimdControl(original.Enabled, original.MinPixels, &state);
+    YuvNote("timings, ms for the frames (scalar / SSE2, two passes), SSE2 fps and speed-up:\n");
+    for (t = 0; t < numTimings; t++) {
+        DWORD scalar = timings[t].ms[0][0] + timings[t].ms[1][0];
+        DWORD sse2 = timings[t].ms[0][1] + timings[t].ms[1][1];
+
+        YuvNote("  %-24s %5d  %5lu / %5lu, %5lu / %5lu  %6lu fps  %lu.%02lux\n", timings[t].name,
+                timings[t].frames, timings[t].ms[0][0], timings[t].ms[0][1], timings[t].ms[1][0],
+                timings[t].ms[1][1], sse2 ? timings[t].frames * 2000 / sse2 : 0,
+                sse2 ? scalar / sse2 : 0, sse2 ? (scalar * 100 / sse2) % 100 : 0);
+    }
+    YuvNote("simd: %lu SSE2 blits in all; settings back to %s from %lu pixels\n", state.SimdBlits,
+            state.Enabled ? "on" : "off", state.MinPixels);
+
+    for (f = 0; f < 3; f++) {
+        IDirectDrawSurface7_Release(yuv[f]);
+    }
+    IDirectDrawSurface7_Release(mixed);
+    IDirectDrawSurface7_Release(sprite);
+
+    RedrawWindow(NULL, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+    Report("%s", g_yuvReport);
+    Report("simd: done\n");
+    return 0;
+}
+
 /* ---- "ddtest source": the transfer-source offset (DESIGN.md 12.10 item 4) --- */
 
 static BOOL
@@ -1308,6 +1641,7 @@ main(
     BOOL framesMode = argc > 1 && lstrcmpiA(argv[1], "frames") == 0;
     BOOL sourceMode = argc > 1 && lstrcmpiA(argv[1], "source") == 0;
     BOOL yuvMode = argc > 1 && lstrcmpiA(argv[1], "yuv") == 0;
+    BOOL simdMode = argc > 1 && lstrcmpiA(argv[1], "simd") == 0;
     BOOL burst = argc > 1 && lstrcmpiA(argv[1], "burst") == 0;
     BOOL paths = argc > 1 && lstrcmpiA(argv[1], "paths") == 0;
     DWORD started;
@@ -1346,10 +1680,11 @@ main(
         return 1;
     }
 
-    if (bench || framesMode || sourceMode || yuvMode) {
+    if (bench || framesMode || sourceMode || yuvMode || simdMode) {
         int result = bench ? Bench(primary, argc > 2 ? (ULONG)atoi(argv[2]) : 1)
                    : framesMode ? Frames(dd, primary, argc > 2 && lstrcmpiA(argv[2], "app") == 0)
                    : yuvMode ? Yuv(dd, primary)
+                   : simdMode ? Simd(dd, primary)
                    : Source(dd, primary);
 
         Sleep(60000);       /* keep the console up for a screenshot */

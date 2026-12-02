@@ -43,6 +43,17 @@ typedef struct _PDEV {
     BOOL bDdLocked;
     RECTL rclDdLock;
 
+    /*
+     * SSE2 blit routines (DESIGN.md 12.12). The save buffer is for
+     * EngSaveFloatingPointState, used under the device lock that every
+     * DirectDraw callback holds; NULL if SSE2 is unavailable.
+     */
+    PVOID pvFloatSave;
+    ULONG cjFloatSave;
+    BOOL bSimd;                 /* use the SSE2 routines (needs pvFloatSave) */
+    ULONG ulSimdMinPixels;      /* smaller blits stay scalar */
+    ULONG cSimdBlits;
+
     /* Bounds gathered within one drawing call; guarded by GDI's device lock. */
     BOOL bDirty;
     RECTL rclDirty;
@@ -50,6 +61,12 @@ typedef struct _PDEV {
 
 /* enable.c */
 BOOL bSetMode(PPDEV ppdev);
+
+/* ddraw.c */
+VOID vInitSimd(VOID);
+VOID vEnableSimd(PPDEV ppdev);
+VOID vDisableSimd(PPDEV ppdev);
+VOID vSimdControl(PPDEV ppdev, const VIOGPU_SIMD_CONTROL *pControl, VIOGPU_SIMD_STATE *pState);
 
 /* draw.c */
 #define FLUSH_HOOKS (HOOK_BITBLT | HOOK_COPYBITS | HOOK_STRETCHBLT | HOOK_STRETCHBLTROP | \

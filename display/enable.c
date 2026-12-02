@@ -64,6 +64,7 @@ DrvEnableDriver(
     pded->iDriverVersion = DDI_DRIVER_VERSION_NT5_01;
     pded->c = sizeof(gadrvfn) / sizeof(gadrvfn[0]);
     pded->pdrvfn = (DRVFN *)gadrvfn;
+    vInitSimd();
     return TRUE;
 }
 
@@ -330,6 +331,7 @@ DrvEnablePDEV(
     devinfo.hpalDefault = ppdev->hpalDefault;
     memcpy(pdi, &devinfo, min(cjDevInfo, sizeof(devinfo)));
 
+    vEnableSimd(ppdev);
     LOG(("PDEV enabled: mode %u, %dx%d\n", ppdev->ulMode, ppdev->cxScreen, ppdev->cyScreen));
     return (DHPDEV)ppdev;
 }
@@ -350,6 +352,7 @@ DrvDisablePDEV(
 {
     PPDEV ppdev = (PPDEV)dhpdev;
 
+    vDisableSimd(ppdev);
     EngDeletePalette(ppdev->hpalDefault);
     EngFreeMem(ppdev);
 }
@@ -381,7 +384,8 @@ DrvEscape(
 #if DBG
                 *(ULONG *)pvIn == VIOGPU_ESCAPE_SET_SOURCE ||
 #endif
-                *(ULONG *)pvIn == VIOGPU_ESCAPE_FLUSH_CONTROL);
+                *(ULONG *)pvIn == VIOGPU_ESCAPE_FLUSH_CONTROL ||
+                *(ULONG *)pvIn == VIOGPU_ESCAPE_SIMD_CONTROL);
 
 #if DBG
     /* Testing only: point the host at another region of video memory (12.4). */
@@ -411,6 +415,19 @@ DrvEscape(
             return 0;
         }
         memcpy(pvOut, &stats, sizeof(stats));
+        return 1;
+    }
+
+    case VIOGPU_ESCAPE_SIMD_CONTROL: {
+        VIOGPU_SIMD_CONTROL control;
+        VIOGPU_SIMD_STATE state;
+
+        if (cjIn < sizeof(control) || pvIn == NULL || cjOut < sizeof(state) || pvOut == NULL) {
+            return 0;
+        }
+        memcpy(&control, pvIn, sizeof(control));
+        vSimdControl(ppdev, &control, &state);
+        memcpy(pvOut, &state, sizeof(state));
         return 1;
     }
 

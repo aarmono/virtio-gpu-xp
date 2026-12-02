@@ -124,4 +124,29 @@ typedef struct _VIOGPU_VIDEO_MEMORY {
     ULONG CompositeBytes;
 } VIOGPU_VIDEO_MEMORY;
 
+/*
+ * SIMD blit routines (DESIGN.md 12.12), handled by the display driver alone:
+ * read the state and optionally switch the SSE2 routines off or on, or
+ * change the smallest blit they are used for, so that measurements can
+ * compare both in one boot. ExtEscape with VIOGPU_SIMD_CONTROL in and
+ * VIOGPU_SIMD_STATE out; returns a positive value on success.
+ */
+#define VIOGPU_ESCAPE_SIMD_CONTROL          0x00011004
+
+#define VIOGPU_SIMD_KEEP        0xFFFFFFFF  /* leave the setting as it is */
+
+typedef struct _VIOGPU_SIMD_CONTROL {
+    ULONG Enable;       /* 0 scalar only, 1 SSE2 where it applies (if available) */
+    ULONG MinPixels;    /* blits of fewer pixels stay scalar */
+} VIOGPU_SIMD_CONTROL;
+
+typedef struct _VIOGPU_SIMD_STATE {
+    ULONG Available;    /* the system enabled SSE2 and the driver can save the FPU state */
+    ULONG Enabled;      /* in effect after this call */
+    ULONG MinPixels;
+    ULONG SimdBlits;    /* blits that ran an SSE2 routine since the PDEV was enabled */
+    ULONG SaveBytes;    /* EngSaveFloatingPointState's buffer size, 0 if unavailable */
+    ULONG Tcg;          /* running under QEMU's TCG, where the SSE2 routines start off */
+} VIOGPU_SIMD_STATE;
+
 #endif /* VIOGPU_IOCTL_H */
