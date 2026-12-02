@@ -84,6 +84,9 @@ switch ($Mode) {
             $qemuArgs += @('-vga', 'std')
         }
 
+        # Checked drivers log to port 0xE9; QEMU writes that to vm\debug.log.
+        $qemuArgs += @('-debugcon', "file:$vmDir\debug.log")
+
         # COM1 on a named pipe for kd/windbg. QEMU does not start the guest
         # until a client connects to the pipe, so this is opt-in.
         if ($KernelDebug) {
@@ -95,7 +98,9 @@ switch ($Mode) {
         # cannot be read-only: QEMU exits with "Block node is read-only".)
         $out = Join-Path $vmDir 'share'
         New-Item -ItemType Directory -Force $out | Out-Null
-        foreach ($f in "miniport\obj${Config}_wxp_x86\i386\viogpu.sys",
+        foreach ($f in "miniport\viogpu.inf",
+                       "tools\drvinst\obj${Config}_wxp_x86\i386\drvinst.exe",
+                       "miniport\obj${Config}_wxp_x86\i386\viogpu.sys",
                        "miniport\obj${Config}_wxp_x86\i386\viogpu.pdb",
                        "display\obj${Config}_wxp_x86\i386\viogpud.dll",
                        "display\obj${Config}_wxp_x86\i386\viogpud.pdb") {

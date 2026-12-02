@@ -1,8 +1,14 @@
 /*
  * viogpu.sys - virtio-gpu video miniport for Windows XP.
  *
- * Skeleton only: registers with videoprt and claims no device. It exists to
- * prove the toolchain; see the design document for what goes here.
+ * Stage 1 of DESIGN.md: PCI/virtio transport, device bring-up, mode list,
+ * mode set, the standard IOCTLs, reset and power.
+ *
+ * Not here yet: the asynchronous flush path (DPC, IOCTL_VIOGPU_FLUSH), the
+ * cursor queue, host-resize handling and DirectDraw sharing. Until the flush
+ * path exists, every command is synchronous (submit, kick, poll) with queue
+ * interrupts suppressed, and a once-a-second timer pushes the whole frame so
+ * the stock framebuf.dll can be used to see a picture.
  */
 
 #include "dderror.h"
@@ -10,10 +16,836 @@
 #include "miniport.h"
 #include "ntddvdeo.h"
 #include "video.h"
+#include <stddef.h>
+#include <stdarg.h>
+#include "virtio_gpu.h"
+
+/* videoprt has no call that returns a physical address for RAM. */
+__declspec(dllimport) PHYSICAL_ADDRESS __stdcall MmGetPhysicalAddress(PVOID BaseAddress);
+
+#define VIOGPU_PAGE_SIZE        4096
+#define VIOGPU_QUEUE_SIZE       64          /* ring fits one page at this size */
+#define VIOGPU_NUM_QUEUES       2
+#define VIOGPU_MAX_MODES        24
+#define VIOGPU_MAX_WIDTH        1920
+#define VIOGPU_MAX_HEIGHT       1200
+#define VIOGPU_FB_BYTES         (VIOGPU_MAX_WIDTH * VIOGPU_MAX_HEIGHT * 4)
+#define VIOGPU_FB_RESOURCE      1
+#define VIOGPU_NO_MODE          0xFFFFFFFF
+
+/* Ring layout inside a queue's page. */
+#define VIOGPU_AVAIL_OFFSET     (VIOGPU_QUEUE_SIZE * sizeof(VRING_DESC))
+#define VIOGPU_USED_OFFSET      1160
+C_ASSERT(VIOGPU_AVAIL_OFFSET + 4 + 2 * VIOGPU_QUEUE_SIZE + 2 <= VIOGPU_USED_OFFSET);
+C_ASSERT(VIOGPU_USED_OFFSET + 4 + 8 * VIOGPU_QUEUE_SIZE + 2 <= VIOGPU_PAGE_SIZE);
+
+/* One backing entry per framebuffer page in the worst case. */
+#define VIOGPU_MAX_ENTRIES      (VIOGPU_FB_BYTES / VIOGPU_PAGE_SIZE)
+#define VIOGPU_ENTRY_BYTES      (VIOGPU_MAX_ENTRIES * sizeof(VIRTIO_GPU_MEM_ENTRY))
+C_ASSERT(VIOGPU_FB_BYTES % VIOGPU_PAGE_SIZE == 0);
+
+/*
+ * DMA block: one page per queue, one page of command/response buffers, then
+ * the framebuffer's backing entry array.
+ */
+#define VIOGPU_ENTRY_OFFSET     ((VIOGPU_NUM_QUEUES + 1) * VIOGPU_PAGE_SIZE)
+#define VIOGPU_DMA_BYTES        (VIOGPU_ENTRY_OFFSET + VIOGPU_ENTRY_BYTES)
+#define VIOGPU_CMD_OFFSET       0
+#define VIOGPU_CMD_BYTES        256
+#define VIOGPU_RESP_OFFSET      VIOGPU_CMD_BYTES
+#define VIOGPU_RESP_BYTES       sizeof(VIRTIO_GPU_RESP_EDID)
+C_ASSERT(VIOGPU_RESP_OFFSET + VIOGPU_RESP_BYTES <= VIOGPU_PAGE_SIZE);
+
+/* 20 us stalls; about two seconds before a command is declared lost. */
+#define VIOGPU_POLL_STALL_US    20
+#define VIOGPU_POLL_LIMIT       100000
+
+typedef struct _VIOGPU_QUEUE {
+    USHORT Index;
+    USHORT Size;
+    USHORT LastUsed;
+    ULONGLONG PagePa;
+    VRING_DESC *Desc;
+    volatile VRING_AVAIL *Avail;
+    volatile VRING_USED *Used;
+    PUSHORT Notify;
+} VIOGPU_QUEUE;
+
+typedef struct _VIOGPU_MODE {
+    USHORT Width;
+    USHORT Height;
+} VIOGPU_MODE;
 
 typedef struct _VIOGPU_DEVICE_EXTENSION {
-    ULONG Reserved;
+    /* Mapped virtio configuration structures. */
+    PUCHAR CommonCfg;
+    PUCHAR NotifyCfg;
+    PUCHAR IsrCfg;
+    PUCHAR DeviceCfg;
+    ULONG NotifyCfgLength;
+    ULONG NotifyOffMultiplier;
+
+    /* Rings and command buffers. */
+    PUCHAR Dma;
+    ULONGLONG DmaPa;
+    VIOGPU_QUEUE Queue[VIOGPU_NUM_QUEUES];
+    PUCHAR Cmd;
+    PUCHAR Resp;
+    ULONGLONG CmdPa;
+    ULONGLONG RespPa;
+    PSPIN_LOCK Lock;            /* guards the queues and Cmd/Resp */
+
+    PUCHAR FrameBuffer;
+    VIRTIO_GPU_MEM_ENTRY *Entries;  /* physical runs backing FrameBuffer */
+    ULONGLONG EntriesPa;
+    ULONG NumEntries;
+
+    BOOLEAN QueuesLive;         /* device initialised and answering */
+    BOOLEAN EdidNegotiated;
+    BOOLEAN ResourceCreated;
+    BOOLEAN ModeActive;
+    BOOLEAN EdidValid;
+    ULONG CurrentMode;
+    ULONG NumModes;
+    VIOGPU_MODE Modes[VIOGPU_MAX_MODES];
+    ULONG ConfigChanges;        /* config interrupts seen; not acted on yet */
+    UCHAR Edid[128];
 } VIOGPU_DEVICE_EXTENSION, *PVIOGPU_DEVICE_EXTENSION;
+
+static const VIOGPU_MODE ViogpuStandardModes[] = {
+    {  640,  480 }, {  800,  600 }, { 1024,  768 }, { 1152,  864 },
+    { 1280,  720 }, { 1280,  800 }, { 1280,  960 }, { 1280, 1024 },
+    { 1366,  768 }, { 1440,  900 }, { 1600,  900 }, { 1600, 1200 },
+    { 1680, 1050 }, { 1920, 1080 }, { 1920, 1200 },
+};
+
+/* ---- Debug log ---------------------------------------------------------- */
+
+#if DBG
+
+int __cdecl _vsnprintf(char *buffer, size_t count, const char *format, va_list args);
+
+/*
+ * Checked builds log to I/O port 0xE9, which QEMU's isa-debugcon device
+ * (-debugcon file:...) writes to a host file. No kernel debugger needed.
+ */
+static VOID
+ViogpuLogPrint(
+    const char *Format,
+    ...
+    )
+{
+    char text[200];
+    char *p;
+    va_list args;
+
+    va_start(args, Format);
+    _vsnprintf(text, sizeof(text) - 1, Format, args);
+    va_end(args);
+    text[sizeof(text) - 1] = '\0';
+
+    for (p = "viogpu: "; *p != '\0'; p++) {
+        VideoPortWritePortUchar((PUCHAR)(ULONG_PTR)0xE9, (UCHAR)*p);
+    }
+    for (p = text; *p != '\0'; p++) {
+        VideoPortWritePortUchar((PUCHAR)(ULONG_PTR)0xE9, (UCHAR)*p);
+    }
+}
+
+#define ViogpuLog(args) ViogpuLogPrint args
+
+#else
+
+#define ViogpuLog(args)
+
+#endif
+
+/* ---- Register access ---------------------------------------------------- */
+
+#define CommonRead8(ext, off)       VideoPortReadRegisterUchar((ext)->CommonCfg + (off))
+#define CommonRead16(ext, off)      VideoPortReadRegisterUshort((PUSHORT)((ext)->CommonCfg + (off)))
+#define CommonRead32(ext, off)      VideoPortReadRegisterUlong((PULONG)((ext)->CommonCfg + (off)))
+#define CommonWrite8(ext, off, v)   VideoPortWriteRegisterUchar((ext)->CommonCfg + (off), (UCHAR)(v))
+#define CommonWrite16(ext, off, v)  VideoPortWriteRegisterUshort((PUSHORT)((ext)->CommonCfg + (off)), (USHORT)(v))
+#define CommonWrite32(ext, off, v)  VideoPortWriteRegisterUlong((PULONG)((ext)->CommonCfg + (off)), (ULONG)(v))
+
+static VOID
+CommonWrite64(
+    PVIOGPU_DEVICE_EXTENSION Ext,
+    ULONG Offset,
+    ULONGLONG Value
+    )
+{
+    CommonWrite32(Ext, Offset, (ULONG)Value);
+    CommonWrite32(Ext, Offset + 4, (ULONG)(Value >> 32));
+}
+
+/* ---- Transport ---------------------------------------------------------- */
+
+/*
+ * Put the device back in its reset state. On virtio-vga this hands the
+ * display back to the VGA side. Callable at any IRQL, including bugcheck.
+ */
+static VOID
+ViogpuResetDevice(
+    PVIOGPU_DEVICE_EXTENSION Ext
+    )
+{
+    ULONG i;
+
+    Ext->QueuesLive = FALSE;
+    Ext->ModeActive = FALSE;
+    Ext->ResourceCreated = FALSE;
+
+    if (Ext->CommonCfg == NULL) {
+        return;
+    }
+
+    CommonWrite8(Ext, VIRTIO_COMMON_STATUS, 0);
+    for (i = 0; i < 1000 && CommonRead8(Ext, VIRTIO_COMMON_STATUS) != 0; i++) {
+        VideoPortStallExecution(50);
+    }
+}
+
+static BOOLEAN
+ViogpuSetupQueue(
+    PVIOGPU_DEVICE_EXTENSION Ext,
+    USHORT Index
+    )
+{
+    VIOGPU_QUEUE *q = &Ext->Queue[Index];
+    PUCHAR page = Ext->Dma + Index * VIOGPU_PAGE_SIZE;
+    USHORT size;
+    ULONG notifyOffset;
+
+    CommonWrite16(Ext, VIRTIO_COMMON_Q_SELECT, Index);
+    size = CommonRead16(Ext, VIRTIO_COMMON_Q_SIZE);
+    if (size < 2) {
+        ViogpuLog(("queue %u: size %u unusable\n", Index, size));
+        return FALSE;
+    }
+
+    /* The driver may shrink a queue; one page holds a 64-entry ring. */
+    if (size > VIOGPU_QUEUE_SIZE) {
+        size = VIOGPU_QUEUE_SIZE;
+    }
+    CommonWrite16(Ext, VIRTIO_COMMON_Q_SIZE, size);
+
+    VideoPortZeroMemory(page, VIOGPU_PAGE_SIZE);
+    /* A smaller device queue keeps the page layout and uses fewer entries. */
+    q->Index = Index;
+    q->Size = size;
+    q->LastUsed = 0;
+    q->PagePa = Ext->DmaPa + Index * VIOGPU_PAGE_SIZE;
+    q->Desc = (VRING_DESC *)page;
+    q->Avail = (volatile VRING_AVAIL *)(page + VIOGPU_AVAIL_OFFSET);
+    q->Used = (volatile VRING_USED *)(page + VIOGPU_USED_OFFSET);
+
+    /* Completion is polled for now, so ask the device not to interrupt. */
+    q->Avail->Flags = VRING_AVAIL_F_NO_INTERRUPT;
+
+    notifyOffset = (ULONG)CommonRead16(Ext, VIRTIO_COMMON_Q_NOFF) * Ext->NotifyOffMultiplier;
+    if (notifyOffset + sizeof(USHORT) > Ext->NotifyCfgLength) {
+        ViogpuLog(("queue %u: notify offset %u outside the mapping\n", Index, notifyOffset));
+        return FALSE;
+    }
+    q->Notify = (PUSHORT)(Ext->NotifyCfg + notifyOffset);
+
+    CommonWrite64(Ext, VIRTIO_COMMON_Q_DESC, q->PagePa);
+    CommonWrite64(Ext, VIRTIO_COMMON_Q_AVAIL, q->PagePa + VIOGPU_AVAIL_OFFSET);
+    CommonWrite64(Ext, VIRTIO_COMMON_Q_USED, q->PagePa + VIOGPU_USED_OFFSET);
+    CommonWrite16(Ext, VIRTIO_COMMON_Q_ENABLE, 1);
+    return TRUE;
+}
+
+/* DESIGN.md 5.1 steps 2 to 6. Safe to call again after a reset. */
+static BOOLEAN
+ViogpuStartDevice(
+    PVIOGPU_DEVICE_EXTENSION Ext
+    )
+{
+    ULONG featuresLo;
+    ULONG featuresHi;
+    UCHAR status;
+    USHORT i;
+
+    ViogpuResetDevice(Ext);
+
+    status = VIRTIO_STATUS_ACKNOWLEDGE;
+    CommonWrite8(Ext, VIRTIO_COMMON_STATUS, status);
+    status |= VIRTIO_STATUS_DRIVER;
+    CommonWrite8(Ext, VIRTIO_COMMON_STATUS, status);
+
+    CommonWrite32(Ext, VIRTIO_COMMON_DFSELECT, 0);
+    featuresLo = CommonRead32(Ext, VIRTIO_COMMON_DF);
+    CommonWrite32(Ext, VIRTIO_COMMON_DFSELECT, 1);
+    featuresHi = CommonRead32(Ext, VIRTIO_COMMON_DF);
+    ViogpuLog(("device features %08x:%08x\n", featuresHi, featuresLo));
+
+    if ((featuresHi & VIRTIO_F_VERSION_1_HI) == 0) {
+        ViogpuLog(("device does not offer VIRTIO_F_VERSION_1\n"));
+        goto Fail;
+    }
+
+    Ext->EdidNegotiated = (BOOLEAN)((featuresLo & VIRTIO_GPU_F_EDID_LO) != 0);
+    CommonWrite32(Ext, VIRTIO_COMMON_GFSELECT, 0);
+    CommonWrite32(Ext, VIRTIO_COMMON_GF, featuresLo & VIRTIO_GPU_F_EDID_LO);
+    CommonWrite32(Ext, VIRTIO_COMMON_GFSELECT, 1);
+    CommonWrite32(Ext, VIRTIO_COMMON_GF, VIRTIO_F_VERSION_1_HI);
+
+    status |= VIRTIO_STATUS_FEATURES_OK;
+    CommonWrite8(Ext, VIRTIO_COMMON_STATUS, status);
+    if ((CommonRead8(Ext, VIRTIO_COMMON_STATUS) & VIRTIO_STATUS_FEATURES_OK) == 0) {
+        ViogpuLog(("device rejected the feature set\n"));
+        goto Fail;
+    }
+
+    if (CommonRead16(Ext, VIRTIO_COMMON_NUMQ) < VIOGPU_NUM_QUEUES) {
+        ViogpuLog(("device has too few queues\n"));
+        goto Fail;
+    }
+    for (i = 0; i < VIOGPU_NUM_QUEUES; i++) {
+        if (!ViogpuSetupQueue(Ext, i)) {
+            goto Fail;
+        }
+    }
+
+    status |= VIRTIO_STATUS_DRIVER_OK;
+    CommonWrite8(Ext, VIRTIO_COMMON_STATUS, status);
+
+    Ext->QueuesLive = TRUE;
+    ViogpuLog(("device started, status %02x\n", CommonRead8(Ext, VIRTIO_COMMON_STATUS)));
+    return TRUE;
+
+Fail:
+    CommonWrite8(Ext, VIRTIO_COMMON_STATUS, status | VIRTIO_STATUS_FAILED);
+    return FALSE;
+}
+
+/* ---- Synchronous commands ----------------------------------------------- */
+
+/*
+ * Start a command: take the lock, clear the command buffer and set the type.
+ * Every ViogpuBegin must be paired with ViogpuEnd.
+ */
+static PVOID
+ViogpuBegin(
+    PVIOGPU_DEVICE_EXTENSION Ext,
+    ULONG Type,
+    ULONG CmdBytes,
+    PUCHAR OldIrql
+    )
+{
+    VIRTIO_GPU_CTRL_HDR *hdr = (VIRTIO_GPU_CTRL_HDR *)Ext->Cmd;
+
+    VideoPortAcquireSpinLock(Ext, Ext->Lock, OldIrql);
+    VideoPortZeroMemory(Ext->Cmd, CmdBytes);
+    hdr->Type = Type;
+    return Ext->Cmd;
+}
+
+/*
+ * Submit the prepared command on a queue and poll for its response. Returns
+ * TRUE if the response type is the expected one. The response stays valid in
+ * Ext->Resp until ViogpuEnd. ExtraBytes, if nonzero, describes a second
+ * device-readable buffer that continues the command.
+ */
+static BOOLEAN
+ViogpuSubmitEx(
+    PVIOGPU_DEVICE_EXTENSION Ext,
+    ULONG QueueIndex,
+    ULONG CmdBytes,
+    ULONGLONG ExtraPa,
+    ULONG ExtraBytes,
+    ULONG RespBytes,
+    ULONG ExpectedType
+    )
+{
+    VIOGPU_QUEUE *q = &Ext->Queue[QueueIndex];
+    VIRTIO_GPU_CTRL_HDR *cmd = (VIRTIO_GPU_CTRL_HDR *)Ext->Cmd;
+    VIRTIO_GPU_CTRL_HDR *resp = (VIRTIO_GPU_CTRL_HDR *)Ext->Resp;
+    USHORT availIdx;
+    USHORT last = 0;
+    ULONG i;
+
+    if (!Ext->QueuesLive) {
+        return FALSE;
+    }
+
+    resp->Type = 0;
+
+    /* Only one command is ever outstanding, so the first descriptors suffice. */
+    q->Desc[0].Addr = Ext->CmdPa;
+    q->Desc[0].Len = CmdBytes;
+    q->Desc[0].Flags = VRING_DESC_F_NEXT;
+    if (ExtraBytes != 0) {
+        last = 1;
+        q->Desc[0].Next = last;
+        q->Desc[last].Addr = ExtraPa;
+        q->Desc[last].Len = ExtraBytes;
+        q->Desc[last].Flags = VRING_DESC_F_NEXT;
+    }
+    last++;
+    q->Desc[last - 1].Next = last;
+    q->Desc[last].Addr = Ext->RespPa;
+    q->Desc[last].Len = RespBytes;
+    q->Desc[last].Flags = VRING_DESC_F_WRITE;
+    q->Desc[last].Next = 0;
+
+    availIdx = q->Avail->Idx;
+    q->Avail->Ring[availIdx % q->Size] = 0;
+    q->Avail->Idx = (USHORT)(availIdx + 1);
+
+    VideoPortWriteRegisterUshort(q->Notify, q->Index);
+
+    for (i = 0; q->Used->Idx == q->LastUsed; i++) {
+        if (i == VIOGPU_POLL_LIMIT) {
+            /* Stop using the device rather than stall on every command. */
+            Ext->QueuesLive = FALSE;
+            Ext->ModeActive = FALSE;
+            ViogpuLog(("command %04x timed out\n", cmd->Type));
+            return FALSE;
+        }
+        VideoPortStallExecution(VIOGPU_POLL_STALL_US);
+    }
+    q->LastUsed = q->Used->Idx;
+
+    if (resp->Type != ExpectedType) {
+        ViogpuLog(("command %04x: response %04x, expected %04x\n",
+                   cmd->Type, resp->Type, ExpectedType));
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static BOOLEAN
+ViogpuSubmit(
+    PVIOGPU_DEVICE_EXTENSION Ext,
+    ULONG QueueIndex,
+    ULONG CmdBytes,
+    ULONG RespBytes,
+    ULONG ExpectedType
+    )
+{
+    return ViogpuSubmitEx(Ext, QueueIndex, CmdBytes, 0, 0, RespBytes, ExpectedType);
+}
+
+static VOID
+ViogpuEnd(
+    PVIOGPU_DEVICE_EXTENSION Ext,
+    UCHAR OldIrql
+    )
+{
+    VideoPortReleaseSpinLock(Ext, Ext->Lock, OldIrql);
+}
+
+static BOOLEAN
+ViogpuGetDisplayInfo(
+    PVIOGPU_DEVICE_EXTENSION Ext,
+    PULONG Width,
+    PULONG Height
+    )
+{
+    VIRTIO_GPU_RESP_DISPLAY_INFO *resp = (VIRTIO_GPU_RESP_DISPLAY_INFO *)Ext->Resp;
+    BOOLEAN ok;
+    UCHAR irql;
+
+    ViogpuBegin(Ext, VIRTIO_GPU_CMD_GET_DISPLAY_INFO, sizeof(VIRTIO_GPU_CTRL_HDR), &irql);
+    ok = ViogpuSubmit(Ext, VIRTIO_GPU_QUEUE_CONTROL, sizeof(VIRTIO_GPU_CTRL_HDR),
+                      sizeof(*resp), VIRTIO_GPU_RESP_OK_DISPLAY_INFO);
+    if (ok) {
+        ok = (BOOLEAN)(resp->Modes[0].Enabled != 0);
+        *Width = resp->Modes[0].Rect.Width;
+        *Height = resp->Modes[0].Rect.Height;
+    }
+    ViogpuEnd(Ext, irql);
+    return ok;
+}
+
+static VOID
+ViogpuGetEdid(
+    PVIOGPU_DEVICE_EXTENSION Ext
+    )
+{
+    VIRTIO_GPU_GET_EDID *cmd;
+    VIRTIO_GPU_RESP_EDID *resp = (VIRTIO_GPU_RESP_EDID *)Ext->Resp;
+    UCHAR irql;
+
+    cmd = ViogpuBegin(Ext, VIRTIO_GPU_CMD_GET_EDID, sizeof(*cmd), &irql);
+    cmd->Scanout = 0;
+    if (ViogpuSubmit(Ext, VIRTIO_GPU_QUEUE_CONTROL, sizeof(*cmd), sizeof(*resp),
+                     VIRTIO_GPU_RESP_OK_EDID) &&
+        resp->Size >= sizeof(Ext->Edid)) {
+        VideoPortMoveMemory(Ext->Edid, resp->Edid, sizeof(Ext->Edid));
+        Ext->EdidValid = TRUE;
+    }
+    ViogpuEnd(Ext, irql);
+}
+
+static BOOLEAN
+ViogpuResourceCreate2d(
+    PVIOGPU_DEVICE_EXTENSION Ext,
+    ULONG ResourceId,
+    ULONG Format,
+    ULONG Width,
+    ULONG Height
+    )
+{
+    VIRTIO_GPU_RESOURCE_CREATE_2D *cmd;
+    BOOLEAN ok;
+    UCHAR irql;
+
+    cmd = ViogpuBegin(Ext, VIRTIO_GPU_CMD_RESOURCE_CREATE_2D, sizeof(*cmd), &irql);
+    cmd->ResourceId = ResourceId;
+    cmd->Format = Format;
+    cmd->Width = Width;
+    cmd->Height = Height;
+    ok = ViogpuSubmit(Ext, VIRTIO_GPU_QUEUE_CONTROL, sizeof(*cmd),
+                      sizeof(VIRTIO_GPU_CTRL_HDR), VIRTIO_GPU_RESP_OK_NODATA);
+    ViogpuEnd(Ext, irql);
+    return ok;
+}
+
+/* RESOURCE_UNREF or RESOURCE_DETACH_BACKING. */
+static BOOLEAN
+ViogpuResourceIdCommand(
+    PVIOGPU_DEVICE_EXTENSION Ext,
+    ULONG Type,
+    ULONG ResourceId
+    )
+{
+    VIRTIO_GPU_RESOURCE_ID_CMD *cmd;
+    BOOLEAN ok;
+    UCHAR irql;
+
+    cmd = ViogpuBegin(Ext, Type, sizeof(*cmd), &irql);
+    cmd->ResourceId = ResourceId;
+    ok = ViogpuSubmit(Ext, VIRTIO_GPU_QUEUE_CONTROL, sizeof(*cmd),
+                      sizeof(VIRTIO_GPU_CTRL_HDR), VIRTIO_GPU_RESP_OK_NODATA);
+    ViogpuEnd(Ext, irql);
+    return ok;
+}
+
+/* Attach the whole framebuffer allocation as the resource's backing. */
+static BOOLEAN
+ViogpuAttachBacking(
+    PVIOGPU_DEVICE_EXTENSION Ext,
+    ULONG ResourceId
+    )
+{
+    VIRTIO_GPU_RESOURCE_ATTACH_BACKING *cmd;
+    BOOLEAN ok;
+    UCHAR irql;
+
+    cmd = ViogpuBegin(Ext, VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING, sizeof(*cmd), &irql);
+    cmd->ResourceId = ResourceId;
+    cmd->NrEntries = Ext->NumEntries;
+    ok = ViogpuSubmitEx(Ext, VIRTIO_GPU_QUEUE_CONTROL, sizeof(*cmd), Ext->EntriesPa,
+                        Ext->NumEntries * sizeof(VIRTIO_GPU_MEM_ENTRY),
+                        sizeof(VIRTIO_GPU_CTRL_HDR), VIRTIO_GPU_RESP_OK_NODATA);
+    ViogpuEnd(Ext, irql);
+    return ok;
+}
+
+static BOOLEAN
+ViogpuSetScanout(
+    PVIOGPU_DEVICE_EXTENSION Ext,
+    ULONG ResourceId,
+    ULONG Width,
+    ULONG Height
+    )
+{
+    VIRTIO_GPU_SET_SCANOUT *cmd;
+    BOOLEAN ok;
+    UCHAR irql;
+
+    cmd = ViogpuBegin(Ext, VIRTIO_GPU_CMD_SET_SCANOUT, sizeof(*cmd), &irql);
+    cmd->Rect.Width = Width;
+    cmd->Rect.Height = Height;
+    cmd->ScanoutId = 0;
+    cmd->ResourceId = ResourceId;
+    ok = ViogpuSubmit(Ext, VIRTIO_GPU_QUEUE_CONTROL, sizeof(*cmd),
+                      sizeof(VIRTIO_GPU_CTRL_HDR), VIRTIO_GPU_RESP_OK_NODATA);
+    ViogpuEnd(Ext, irql);
+    return ok;
+}
+
+/* DESIGN.md 5.3: TRANSFER_TO_HOST_2D then RESOURCE_FLUSH for one rectangle. */
+static BOOLEAN
+ViogpuFlushRect(
+    PVIOGPU_DEVICE_EXTENSION Ext,
+    ULONG X,
+    ULONG Y,
+    ULONG Width,
+    ULONG Height,
+    ULONG Stride
+    )
+{
+    VIRTIO_GPU_TRANSFER_TO_HOST_2D *transfer;
+    VIRTIO_GPU_RESOURCE_FLUSH *flush;
+    BOOLEAN ok;
+    UCHAR irql;
+
+    transfer = ViogpuBegin(Ext, VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D, sizeof(*transfer), &irql);
+    transfer->Rect.X = X;
+    transfer->Rect.Y = Y;
+    transfer->Rect.Width = Width;
+    transfer->Rect.Height = Height;
+    transfer->Offset = (ULONGLONG)Y * Stride + (ULONGLONG)X * 4;
+    transfer->ResourceId = VIOGPU_FB_RESOURCE;
+    ok = ViogpuSubmit(Ext, VIRTIO_GPU_QUEUE_CONTROL, sizeof(*transfer),
+                      sizeof(VIRTIO_GPU_CTRL_HDR), VIRTIO_GPU_RESP_OK_NODATA);
+    ViogpuEnd(Ext, irql);
+    if (!ok) {
+        return FALSE;
+    }
+
+    flush = ViogpuBegin(Ext, VIRTIO_GPU_CMD_RESOURCE_FLUSH, sizeof(*flush), &irql);
+    flush->Rect.X = X;
+    flush->Rect.Y = Y;
+    flush->Rect.Width = Width;
+    flush->Rect.Height = Height;
+    flush->ResourceId = VIOGPU_FB_RESOURCE;
+    ok = ViogpuSubmit(Ext, VIRTIO_GPU_QUEUE_CONTROL, sizeof(*flush),
+                      sizeof(VIRTIO_GPU_CTRL_HDR), VIRTIO_GPU_RESP_OK_NODATA);
+    ViogpuEnd(Ext, irql);
+    return ok;
+}
+
+/* ---- Modes -------------------------------------------------------------- */
+
+static VOID
+ViogpuAddMode(
+    PVIOGPU_DEVICE_EXTENSION Ext,
+    ULONG Width,
+    ULONG Height
+    )
+{
+    ULONG i;
+
+    if (Width < 640 || Height < 480 ||
+        Width > VIOGPU_MAX_WIDTH || Height > VIOGPU_MAX_HEIGHT ||
+        Ext->NumModes == VIOGPU_MAX_MODES) {
+        return;
+    }
+    for (i = 0; i < Ext->NumModes; i++) {
+        if (Ext->Modes[i].Width == Width && Ext->Modes[i].Height == Height) {
+            return;
+        }
+    }
+    Ext->Modes[Ext->NumModes].Width = (USHORT)Width;
+    Ext->Modes[Ext->NumModes].Height = (USHORT)Height;
+    Ext->NumModes++;
+}
+
+static VOID
+ViogpuFillModeInfo(
+    PVIOGPU_DEVICE_EXTENSION Ext,
+    ULONG Index,
+    PVIDEO_MODE_INFORMATION Info
+    )
+{
+    ULONG width = Ext->Modes[Index].Width;
+    ULONG height = Ext->Modes[Index].Height;
+
+    VideoPortZeroMemory(Info, sizeof(*Info));
+    Info->Length = sizeof(*Info);
+    Info->ModeIndex = Index;
+    Info->VisScreenWidth = width;
+    Info->VisScreenHeight = height;
+    Info->ScreenStride = width * 4;
+    Info->NumberOfPlanes = 1;
+    Info->BitsPerPlane = 32;
+    Info->Frequency = 60;
+    Info->XMillimeter = 320;
+    Info->YMillimeter = 240;
+    Info->NumberRedBits = 8;
+    Info->NumberGreenBits = 8;
+    Info->NumberBlueBits = 8;
+    Info->RedMask = 0x00FF0000;
+    Info->GreenMask = 0x0000FF00;
+    Info->BlueMask = 0x000000FF;
+    Info->AttributeFlags = VIDEO_MODE_COLOR | VIDEO_MODE_GRAPHICS;
+    Info->VideoMemoryBitmapWidth = width;
+    Info->VideoMemoryBitmapHeight = height;
+}
+
+/* DESIGN.md 5.2. */
+static VP_STATUS
+ViogpuSetMode(
+    PVIOGPU_DEVICE_EXTENSION Ext,
+    ULONG Index
+    )
+{
+    ULONG width;
+    ULONG height;
+
+    if (Index >= Ext->NumModes) {
+        return ERROR_INVALID_PARAMETER;
+    }
+    width = Ext->Modes[Index].Width;
+    height = Ext->Modes[Index].Height;
+    ViogpuLog(("set mode %u: %ux%u\n", Index, width, height));
+
+    Ext->ModeActive = FALSE;
+
+    /* A reset (text mode, power) leaves the device needing bring-up again. */
+    if (!Ext->QueuesLive && !ViogpuStartDevice(Ext)) {
+        return ERROR_DEV_NOT_EXIST;
+    }
+
+    if (Ext->ResourceCreated) {
+        ViogpuSetScanout(Ext, 0, 0, 0);
+        ViogpuResourceIdCommand(Ext, VIRTIO_GPU_CMD_RESOURCE_DETACH_BACKING, VIOGPU_FB_RESOURCE);
+        ViogpuResourceIdCommand(Ext, VIRTIO_GPU_CMD_RESOURCE_UNREF, VIOGPU_FB_RESOURCE);
+        Ext->ResourceCreated = FALSE;
+    }
+
+    VideoPortZeroMemory(Ext->FrameBuffer, width * height * 4);
+
+    if (!ViogpuResourceCreate2d(Ext, VIOGPU_FB_RESOURCE, VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM,
+                                width, height)) {
+        return ERROR_INVALID_FUNCTION;
+    }
+    Ext->ResourceCreated = TRUE;
+
+    if (!ViogpuAttachBacking(Ext, VIOGPU_FB_RESOURCE) ||
+        !ViogpuSetScanout(Ext, VIOGPU_FB_RESOURCE, width, height) ||
+        !ViogpuFlushRect(Ext, 0, 0, width, height, width * 4)) {
+        return ERROR_INVALID_FUNCTION;
+    }
+
+    Ext->CurrentMode = Index;
+    Ext->ModeActive = TRUE;
+    ViogpuLog(("mode %u active\n", Index));
+    return NO_ERROR;
+}
+
+/* ---- PCI discovery ------------------------------------------------------ */
+
+/* Describe the framebuffer as runs of physically adjacent pages. */
+static VOID
+ViogpuBuildBacking(
+    PVIOGPU_DEVICE_EXTENSION Ext
+    )
+{
+    VIRTIO_GPU_MEM_ENTRY *entries = Ext->Entries;
+    ULONGLONG pa;
+    ULONG offset;
+    ULONG n = 0;
+
+    for (offset = 0; offset < VIOGPU_FB_BYTES; offset += VIOGPU_PAGE_SIZE) {
+        pa = (ULONGLONG)MmGetPhysicalAddress(Ext->FrameBuffer + offset).QuadPart;
+        if (n > 0 && entries[n - 1].Addr + entries[n - 1].Length == pa) {
+            entries[n - 1].Length += VIOGPU_PAGE_SIZE;
+        } else {
+            entries[n].Addr = pa;
+            entries[n].Length = VIOGPU_PAGE_SIZE;
+            entries[n].Padding = 0;
+            n++;
+        }
+    }
+    Ext->NumEntries = n;
+}
+
+/* Map the structure a virtio PCI capability points at. */
+static PUCHAR
+ViogpuMapCapability(
+    PVIOGPU_DEVICE_EXTENSION Ext,
+    const UCHAR *PciHeader,
+    const VIRTIO_PCI_CAP *Cap
+    )
+{
+    PHYSICAL_ADDRESS address;
+    ULONG barLow;
+    ULONG barHigh = 0;
+
+    if (Cap->Bar > 5 || Cap->Length == 0) {
+        return NULL;
+    }
+
+    barLow = *(const ULONG UNALIGNED *)(PciHeader + PCI_CFG_BAR0 + Cap->Bar * 4);
+    if (barLow & 1) {
+        ViogpuLog(("BAR%u is an I/O BAR; not supported\n", Cap->Bar));
+        return NULL;
+    }
+    if ((barLow & 0x6) == 0x4 && Cap->Bar < 5) {
+        barHigh = *(const ULONG UNALIGNED *)(PciHeader + PCI_CFG_BAR0 + (Cap->Bar + 1) * 4);
+    }
+
+    address.LowPart = barLow & ~0xFu;
+    address.HighPart = (LONG)barHigh;
+    address.QuadPart += Cap->Offset;
+
+    return VideoPortGetDeviceBase(Ext, address, Cap->Length, VIDEO_MEMORY_SPACE_MEMORY);
+}
+
+/* Walk the PCI capability list and map the four virtio structures. */
+static BOOLEAN
+ViogpuMapDevice(
+    PVIOGPU_DEVICE_EXTENSION Ext
+    )
+{
+    UCHAR header[64];
+    VIRTIO_PCI_CAP cap;
+    UCHAR offset;
+    ULONG guard;
+
+    if (VideoPortGetBusData(Ext, PCIConfiguration, 0, header, 0, sizeof(header)) != sizeof(header)) {
+        return FALSE;
+    }
+    if (*(USHORT UNALIGNED *)&header[0] != VIRTIO_PCI_VENDOR_ID ||
+        *(USHORT UNALIGNED *)&header[2] != VIRTIO_PCI_DEVICE_ID_GPU) {
+        return FALSE;
+    }
+    if ((header[PCI_CFG_STATUS] & PCI_STATUS_CAP_LIST) == 0) {
+        return FALSE;
+    }
+
+    offset = header[PCI_CFG_CAP_PTR] & 0xFC;
+    for (guard = 0; offset >= 0x40 && guard < 48; guard++) {
+        VideoPortZeroMemory(&cap, sizeof(cap));
+        if (VideoPortGetBusData(Ext, PCIConfiguration, 0, &cap, offset, sizeof(cap)) < 2) {
+            break;
+        }
+
+        if (cap.CapVndr == PCI_CAP_ID_VENDOR && cap.CapLen >= 16) {
+            ViogpuLog(("cap type %u: BAR%u offset %x length %x\n",
+                       cap.CfgType, cap.Bar, cap.Offset, cap.Length));
+
+            /* The first capability of each type is the preferred one. */
+            switch (cap.CfgType) {
+            case VIRTIO_PCI_CAP_COMMON_CFG:
+                if (Ext->CommonCfg == NULL && cap.Length >= VIRTIO_COMMON_MIN_LENGTH) {
+                    Ext->CommonCfg = ViogpuMapCapability(Ext, header, &cap);
+                }
+                break;
+            case VIRTIO_PCI_CAP_NOTIFY_CFG:
+                if (Ext->NotifyCfg == NULL && cap.CapLen >= 20) {
+                    Ext->NotifyCfg = ViogpuMapCapability(Ext, header, &cap);
+                    Ext->NotifyCfgLength = cap.Length;
+                    Ext->NotifyOffMultiplier = cap.NotifyOffMultiplier;
+                }
+                break;
+            case VIRTIO_PCI_CAP_ISR_CFG:
+                if (Ext->IsrCfg == NULL) {
+                    Ext->IsrCfg = ViogpuMapCapability(Ext, header, &cap);
+                }
+                break;
+            case VIRTIO_PCI_CAP_DEVICE_CFG:
+                if (Ext->DeviceCfg == NULL) {
+                    Ext->DeviceCfg = ViogpuMapCapability(Ext, header, &cap);
+                }
+                break;
+            }
+        }
+        offset = cap.CapNext & 0xFC;
+    }
+
+    return (BOOLEAN)(Ext->CommonCfg != NULL && Ext->NotifyCfg != NULL && Ext->IsrCfg != NULL);
+}
+
+/* ---- Miniport callbacks ------------------------------------------------- */
 
 static VP_STATUS
 ViogpuFindAdapter(
@@ -24,13 +856,102 @@ ViogpuFindAdapter(
     PUCHAR Again
     )
 {
-    UNREFERENCED_PARAMETER(HwDeviceExtension);
+    static const WCHAR adapterString[] = L"QEMU virtio-vga";
+    PVIOGPU_DEVICE_EXTENSION ext = HwDeviceExtension;
+    VIDEO_ACCESS_RANGE ranges[6];
+    PHYSICAL_ADDRESS highest;
+    ULONG memorySize = VIOGPU_FB_BYTES;
+    VP_STATUS spinLockStatus;
+    ULONG width = 0;
+    ULONG height = 0;
+    ULONG i;
+
     UNREFERENCED_PARAMETER(HwContext);
     UNREFERENCED_PARAMETER(ArgumentString);
-    UNREFERENCED_PARAMETER(ConfigInfo);
 
     *Again = FALSE;
-    return ERROR_DEV_NOT_EXIST;
+    if (ConfigInfo->Length < sizeof(VIDEO_PORT_CONFIG_INFO)) {
+        return ERROR_INVALID_PARAMETER;
+    }
+
+    /* Claims the PCI resources and fills in the interrupt in ConfigInfo. */
+    VideoPortZeroMemory(ranges, sizeof(ranges));
+    if (VideoPortGetAccessRanges(ext, 0, NULL, 6, ranges, NULL, NULL, NULL) != NO_ERROR) {
+        ViogpuLog(("VideoPortGetAccessRanges failed\n"));
+        return ERROR_DEV_NOT_EXIST;
+    }
+    ViogpuLog(("interrupt level %u vector %u\n",
+               ConfigInfo->BusInterruptLevel, ConfigInfo->BusInterruptVector));
+
+    if (!ViogpuMapDevice(ext)) {
+        ViogpuLog(("virtio capabilities missing or unmappable\n"));
+        return ERROR_DEV_NOT_EXIST;
+    }
+
+    highest.LowPart = 0xFFFFFFFF;
+    highest.HighPart = 0;
+    /*
+     * DESIGN.md section 7: contiguous if possible, else nonpaged pool described
+     * page by page. (In the XP SP3 test guest the 9.2 MB contiguous request
+     * fails even at boot; the pool allocation succeeds and has so far come
+     * back as a single physical run anyway.)
+     */
+    ext->Dma = VideoPortAllocateContiguousMemory(ext, VIOGPU_DMA_BYTES, highest);
+    ext->FrameBuffer = VideoPortAllocateContiguousMemory(ext, VIOGPU_FB_BYTES, highest);
+    if (ext->FrameBuffer == NULL) {
+        ext->FrameBuffer = VideoPortAllocatePool(ext, VpNonPagedPool, VIOGPU_FB_BYTES, 'ugoV');
+    }
+    spinLockStatus = VideoPortCreateSpinLock(ext, &ext->Lock);
+    if (ext->Dma == NULL || ext->FrameBuffer == NULL || spinLockStatus != NO_ERROR) {
+        ViogpuLog(("allocation failed: dma %p framebuffer %p spin lock status %u\n",
+                   ext->Dma, ext->FrameBuffer, spinLockStatus));
+        return ERROR_NOT_ENOUGH_MEMORY;
+    }
+    ext->DmaPa = (ULONGLONG)MmGetPhysicalAddress(ext->Dma).QuadPart;
+    ext->Cmd = ext->Dma + VIOGPU_NUM_QUEUES * VIOGPU_PAGE_SIZE + VIOGPU_CMD_OFFSET;
+    ext->Resp = ext->Dma + VIOGPU_NUM_QUEUES * VIOGPU_PAGE_SIZE + VIOGPU_RESP_OFFSET;
+    ext->CmdPa = ext->DmaPa + VIOGPU_NUM_QUEUES * VIOGPU_PAGE_SIZE + VIOGPU_CMD_OFFSET;
+    ext->RespPa = ext->DmaPa + VIOGPU_NUM_QUEUES * VIOGPU_PAGE_SIZE + VIOGPU_RESP_OFFSET;
+    ext->CurrentMode = VIOGPU_NO_MODE;
+    ext->Entries = (VIRTIO_GPU_MEM_ENTRY *)(ext->Dma + VIOGPU_ENTRY_OFFSET);
+    ext->EntriesPa = ext->DmaPa + VIOGPU_ENTRY_OFFSET;
+    ViogpuBuildBacking(ext);
+    ViogpuLog(("framebuffer va %p in %u physical runs\n", ext->FrameBuffer, ext->NumEntries));
+
+    /*
+     * Bring the device up here rather than in HwInitialize: videoprt can ask
+     * for the monitor child (and its EDID) before the first open.
+     */
+    if (!ViogpuStartDevice(ext)) {
+        return ERROR_DEV_NOT_EXIST;
+    }
+
+    if (ViogpuGetDisplayInfo(ext, &width, &height)) {
+        ViogpuLog(("host preferred size %ux%u\n", width, height));
+        ViogpuAddMode(ext, width, height);
+    }
+    if (ext->EdidNegotiated) {
+        ViogpuGetEdid(ext);
+        ViogpuLog(("EDID %s\n", ext->EdidValid ? "read" : "not available"));
+    }
+    for (i = 0; i < sizeof(ViogpuStandardModes) / sizeof(ViogpuStandardModes[0]); i++) {
+        ViogpuAddMode(ext, ViogpuStandardModes[i].Width, ViogpuStandardModes[i].Height);
+    }
+
+    /* Not VGA compatible as far as videoprt is concerned; vga.sys keeps text mode. */
+    ConfigInfo->VdmPhysicalVideoMemoryAddress.QuadPart = 0;
+    ConfigInfo->VdmPhysicalVideoMemoryLength = 0;
+    ConfigInfo->NumEmulatorAccessEntries = 0;
+    ConfigInfo->EmulatorAccessEntries = NULL;
+    ConfigInfo->EmulatorAccessEntriesContext = 0;
+    ConfigInfo->HardwareStateSize = 0;
+
+    VideoPortSetRegistryParameters(ext, L"HardwareInformation.AdapterString",
+                                   (PVOID)adapterString, sizeof(adapterString));
+    VideoPortSetRegistryParameters(ext, L"HardwareInformation.MemorySize",
+                                   &memorySize, sizeof(memorySize));
+
+    return NO_ERROR;
 }
 
 static BOOLEAN
@@ -38,8 +959,128 @@ ViogpuInitialize(
     PVOID HwDeviceExtension
     )
 {
-    UNREFERENCED_PARAMETER(HwDeviceExtension);
+    /* Temporary: drives ViogpuTimer until the real flush path exists. */
+    VideoPortStartTimer(HwDeviceExtension);
+    return TRUE;
+}
+
+/*
+ * Temporary bring-up aid: push the whole frame once a second so a display
+ * driver that never asks for a flush (framebuf.dll) still shows a picture.
+ */
+static VOID
+ViogpuTimer(
+    PVOID HwDeviceExtension
+    )
+{
+    PVIOGPU_DEVICE_EXTENSION ext = HwDeviceExtension;
+    ULONG width;
+    ULONG height;
+
+    if (!ext->ModeActive) {
+        return;
+    }
+    width = ext->Modes[ext->CurrentMode].Width;
+    height = ext->Modes[ext->CurrentMode].Height;
+    ViogpuFlushRect(ext, 0, 0, width, height, width * 4);
+}
+
+static BOOLEAN
+ViogpuInterrupt(
+    PVOID HwDeviceExtension
+    )
+{
+    PVIOGPU_DEVICE_EXTENSION ext = HwDeviceExtension;
+    UCHAR isr;
+
+    if (ext->IsrCfg == NULL) {
+        return FALSE;
+    }
+
+    /* Reading the ISR status clears it and deasserts INTx. */
+    isr = VideoPortReadRegisterUchar(ext->IsrCfg);
+    if (isr == 0) {
+        return FALSE;
+    }
+    if (isr & VIRTIO_ISR_CONFIG) {
+        ext->ConfigChanges++;
+    }
+    return TRUE;
+}
+
+static BOOLEAN
+ViogpuResetHw(
+    PVOID HwDeviceExtension,
+    ULONG Columns,
+    ULONG Rows
+    )
+{
+    UNREFERENCED_PARAMETER(Columns);
+    UNREFERENCED_PARAMETER(Rows);
+
+    ViogpuResetDevice(HwDeviceExtension);
+
+    /* FALSE asks the HAL to set the text mode through the video BIOS. */
     return FALSE;
+}
+
+static VP_STATUS
+ViogpuGetPowerState(
+    PVOID HwDeviceExtension,
+    ULONG HwId,
+    PVIDEO_POWER_MANAGEMENT VideoPowerControl
+    )
+{
+    UNREFERENCED_PARAMETER(HwDeviceExtension);
+    UNREFERENCED_PARAMETER(HwId);
+    UNREFERENCED_PARAMETER(VideoPowerControl);
+    return NO_ERROR;
+}
+
+static VP_STATUS
+ViogpuSetPowerState(
+    PVOID HwDeviceExtension,
+    ULONG HwId,
+    PVIDEO_POWER_MANAGEMENT VideoPowerControl
+    )
+{
+    PVIOGPU_DEVICE_EXTENSION ext = HwDeviceExtension;
+
+    /* Powering down is a reset; the next mode set brings the device back. */
+    if (HwId == DISPLAY_ADAPTER_HW_ID &&
+        VideoPowerControl->PowerState != VideoPowerOn &&
+        VideoPowerControl->PowerState != VideoPowerHibernate) {
+        ViogpuLog(("power state %u: reset\n", VideoPowerControl->PowerState));
+        ViogpuResetDevice(ext);
+    }
+    return NO_ERROR;
+}
+
+static ULONG
+ViogpuGetVideoChildDescriptor(
+    PVOID HwDeviceExtension,
+    PVIDEO_CHILD_ENUM_INFO ChildEnumInfo,
+    PVIDEO_CHILD_TYPE VideoChildType,
+    PUCHAR ChildDescriptor,
+    PULONG UId,
+    PULONG Unused
+    )
+{
+    PVIOGPU_DEVICE_EXTENSION ext = HwDeviceExtension;
+
+    /* Index 0 is reserved for ACPI enumeration; one monitor at index 1. */
+    if (ChildEnumInfo->ChildIndex != 1) {
+        return VIDEO_ENUM_NO_MORE_DEVICES;
+    }
+
+    *VideoChildType = Monitor;
+    *UId = 1;
+    *Unused = 0;
+    if (ext->EdidValid && ChildDescriptor != NULL &&
+        ChildEnumInfo->ChildDescriptorSize >= sizeof(ext->Edid)) {
+        VideoPortMoveMemory(ChildDescriptor, ext->Edid, sizeof(ext->Edid));
+    }
+    return VIDEO_ENUM_MORE_DEVICES;
 }
 
 static BOOLEAN
@@ -48,9 +1089,120 @@ ViogpuStartIO(
     PVIDEO_REQUEST_PACKET RequestPacket
     )
 {
-    UNREFERENCED_PARAMETER(HwDeviceExtension);
+    PVIOGPU_DEVICE_EXTENSION ext = HwDeviceExtension;
+    VP_STATUS status = ERROR_INVALID_FUNCTION;
+    ULONG information = 0;
+    ULONG i;
 
-    RequestPacket->StatusBlock->Status = ERROR_INVALID_FUNCTION;
+    switch (RequestPacket->IoControlCode) {
+
+    case IOCTL_VIDEO_QUERY_NUM_AVAIL_MODES: {
+        PVIDEO_NUM_MODES out = RequestPacket->OutputBuffer;
+
+        if (RequestPacket->OutputBufferLength < sizeof(*out)) {
+            status = ERROR_INSUFFICIENT_BUFFER;
+            break;
+        }
+        out->NumModes = ext->NumModes;
+        out->ModeInformationLength = sizeof(VIDEO_MODE_INFORMATION);
+        information = sizeof(*out);
+        status = NO_ERROR;
+        break;
+    }
+
+    case IOCTL_VIDEO_QUERY_AVAIL_MODES: {
+        PVIDEO_MODE_INFORMATION out = RequestPacket->OutputBuffer;
+
+        if (RequestPacket->OutputBufferLength < ext->NumModes * sizeof(*out)) {
+            status = ERROR_INSUFFICIENT_BUFFER;
+            break;
+        }
+        for (i = 0; i < ext->NumModes; i++) {
+            ViogpuFillModeInfo(ext, i, &out[i]);
+        }
+        information = ext->NumModes * sizeof(*out);
+        status = NO_ERROR;
+        break;
+    }
+
+    case IOCTL_VIDEO_QUERY_CURRENT_MODE: {
+        PVIDEO_MODE_INFORMATION out = RequestPacket->OutputBuffer;
+
+        if (RequestPacket->OutputBufferLength < sizeof(*out)) {
+            status = ERROR_INSUFFICIENT_BUFFER;
+            break;
+        }
+        if (ext->CurrentMode == VIOGPU_NO_MODE) {
+            status = ERROR_INVALID_FUNCTION;
+            break;
+        }
+        ViogpuFillModeInfo(ext, ext->CurrentMode, out);
+        information = sizeof(*out);
+        status = NO_ERROR;
+        break;
+    }
+
+    case IOCTL_VIDEO_SET_CURRENT_MODE: {
+        PVIDEO_MODE in = RequestPacket->InputBuffer;
+
+        if (RequestPacket->InputBufferLength < sizeof(*in)) {
+            status = ERROR_INSUFFICIENT_BUFFER;
+            break;
+        }
+        /* The top two bits are the NO_ZERO_MEMORY and MAP_MEM_LINEAR flags. */
+        status = ViogpuSetMode(ext, in->RequestedMode & 0x3FFFFFFF);
+        break;
+    }
+
+    case IOCTL_VIDEO_MAP_VIDEO_MEMORY: {
+        PVIDEO_MEMORY_INFORMATION out = RequestPacket->OutputBuffer;
+
+        if (RequestPacket->InputBufferLength < sizeof(VIDEO_MEMORY) ||
+            RequestPacket->OutputBufferLength < sizeof(*out)) {
+            status = ERROR_INSUFFICIENT_BUFFER;
+            break;
+        }
+        /* Nonpaged system memory: valid in every process and session. */
+        out->VideoRamBase = ext->FrameBuffer;
+        out->VideoRamLength = VIOGPU_FB_BYTES;
+        out->FrameBufferBase = ext->FrameBuffer;
+        out->FrameBufferLength = VIOGPU_FB_BYTES;
+        information = sizeof(*out);
+        status = NO_ERROR;
+        break;
+    }
+
+    case IOCTL_VIDEO_GET_CHILD_STATE: {
+        PULONG out = RequestPacket->OutputBuffer;
+
+        if (RequestPacket->OutputBufferLength < sizeof(*out)) {
+            status = ERROR_INSUFFICIENT_BUFFER;
+            break;
+        }
+        /* The one monitor child is always connected. */
+        *out = VIDEO_CHILD_ACTIVE;
+        information = sizeof(*out);
+        status = NO_ERROR;
+        break;
+    }
+
+    case IOCTL_VIDEO_UNMAP_VIDEO_MEMORY:
+        status = NO_ERROR;
+        break;
+
+    case IOCTL_VIDEO_RESET_DEVICE:
+        ViogpuLog(("reset device\n"));
+        ViogpuResetDevice(ext);
+        status = NO_ERROR;
+        break;
+
+    default:
+        ViogpuLog(("unhandled ioctl %08x\n", RequestPacket->IoControlCode));
+        break;
+    }
+
+    RequestPacket->StatusBlock->Status = status;
+    RequestPacket->StatusBlock->Information = information;
     return TRUE;
 }
 
@@ -68,6 +1220,12 @@ DriverEntry(
     initData.HwFindAdapter = ViogpuFindAdapter;
     initData.HwInitialize = ViogpuInitialize;
     initData.HwStartIO = ViogpuStartIO;
+    initData.HwInterrupt = ViogpuInterrupt;
+    initData.HwResetHw = ViogpuResetHw;
+    initData.HwTimer = ViogpuTimer;
+    initData.HwGetPowerState = ViogpuGetPowerState;
+    initData.HwSetPowerState = ViogpuSetPowerState;
+    initData.HwGetVideoChildDescriptor = ViogpuGetVideoChildDescriptor;
     initData.HwDeviceExtensionSize = sizeof(VIOGPU_DEVICE_EXTENSION);
 
     return VideoPortInitialize(Context1, Context2, &initData, NULL);

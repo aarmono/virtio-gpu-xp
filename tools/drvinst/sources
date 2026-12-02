@@ -1,0 +1,9 @@
+TARGETNAME=drvinst
+TARGETTYPE=PROGRAM
+
+UMTYPE=console
+USE_MSVCRT=1
+
+TARGETLIBS=$(SDK_LIB_PATH)\newdev.lib
+
+SOURCES=drvinst.c
