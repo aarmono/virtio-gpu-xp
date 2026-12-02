@@ -4,11 +4,10 @@
  * Stage 1 of DESIGN.md: PCI/virtio transport, device bring-up, mode list,
  * mode set, the standard IOCTLs, reset and power.
  *
- * Not here yet: the asynchronous flush path (DPC, IOCTL_VIOGPU_FLUSH), the
- * cursor queue, host-resize handling and DirectDraw sharing. Until the flush
- * path exists, every command is synchronous (submit, kick, poll) with queue
- * interrupts suppressed, and a once-a-second timer pushes the whole frame so
- * the stock framebuf.dll can be used to see a picture.
+ * Not here yet: the asynchronous flush path (DPC), the cursor queue,
+ * host-resize handling and DirectDraw sharing. Until the DPC path exists,
+ * every command, IOCTL_VIOGPU_FLUSH included, is synchronous (submit, kick,
+ * poll) with queue interrupts suppressed.
  */
 
 #include "dderror.h"
@@ -19,6 +18,7 @@
 #include <stddef.h>
 #include <stdarg.h>
 #include "virtio_gpu.h"
+#include "viogpu_ioctl.h"
 
 /* videoprt has no call that returns a physical address for RAM. */
 __declspec(dllimport) PHYSICAL_ADDRESS __stdcall MmGetPhysicalAddress(PVOID BaseAddress);
@@ -959,30 +959,9 @@ ViogpuInitialize(
     PVOID HwDeviceExtension
     )
 {
-    /* Temporary: drives ViogpuTimer until the real flush path exists. */
-    VideoPortStartTimer(HwDeviceExtension);
+    /* The device was brought up in HwFindAdapter. */
+    UNREFERENCED_PARAMETER(HwDeviceExtension);
     return TRUE;
-}
-
-/*
- * Temporary bring-up aid: push the whole frame once a second so a display
- * driver that never asks for a flush (framebuf.dll) still shows a picture.
- */
-static VOID
-ViogpuTimer(
-    PVOID HwDeviceExtension
-    )
-{
-    PVIOGPU_DEVICE_EXTENSION ext = HwDeviceExtension;
-    ULONG width;
-    ULONG height;
-
-    if (!ext->ModeActive) {
-        return;
-    }
-    width = ext->Modes[ext->CurrentMode].Width;
-    height = ext->Modes[ext->CurrentMode].Height;
-    ViogpuFlushRect(ext, 0, 0, width, height, width * 4);
 }
 
 static BOOLEAN
@@ -1172,6 +1151,39 @@ ViogpuStartIO(
         break;
     }
 
+    case IOCTL_VIOGPU_FLUSH: {
+        VIOGPU_RECT *in = RequestPacket->InputBuffer;
+        LONG width;
+        LONG height;
+        LONG left;
+        LONG top;
+        LONG right;
+        LONG bottom;
+
+        if (RequestPacket->InputBufferLength < sizeof(*in)) {
+            status = ERROR_INSUFFICIENT_BUFFER;
+            break;
+        }
+        if (!ext->ModeActive) {
+            status = ERROR_INVALID_FUNCTION;
+            break;
+        }
+
+        /* Clip to the screen; an empty result is not an error. */
+        width = ext->Modes[ext->CurrentMode].Width;
+        height = ext->Modes[ext->CurrentMode].Height;
+        left = in->Left < 0 ? 0 : in->Left;
+        top = in->Top < 0 ? 0 : in->Top;
+        right = in->Right > width ? width : in->Right;
+        bottom = in->Bottom > height ? height : in->Bottom;
+        status = NO_ERROR;
+        if (left < right && top < bottom &&
+            !ViogpuFlushRect(ext, left, top, right - left, bottom - top, width * 4)) {
+            status = ERROR_DEV_NOT_EXIST;
+        }
+        break;
+    }
+
     case IOCTL_VIDEO_GET_CHILD_STATE: {
         PULONG out = RequestPacket->OutputBuffer;
 
@@ -1222,7 +1234,6 @@ DriverEntry(
     initData.HwStartIO = ViogpuStartIO;
     initData.HwInterrupt = ViogpuInterrupt;
     initData.HwResetHw = ViogpuResetHw;
-    initData.HwTimer = ViogpuTimer;
     initData.HwGetPowerState = ViogpuGetPowerState;
     initData.HwSetPowerState = ViogpuSetPowerState;
     initData.HwGetVideoChildDescriptor = ViogpuGetVideoChildDescriptor;

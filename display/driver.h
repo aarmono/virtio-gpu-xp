@@ -1,0 +1,63 @@
+/*
+ * viogpud.dll - virtio-gpu GDI display driver for Windows XP.
+ * Shared declarations. See DESIGN.md sections 8 and 9.
+ */
+
+#ifndef VIOGPUD_DRIVER_H
+#define VIOGPUD_DRIVER_H
+
+#include <stddef.h>
+#include <stdarg.h>
+#include <limits.h>
+#include <windef.h>
+#include <wingdi.h>
+#include <winddi.h>
+#include <devioctl.h>
+#include <ntddvdeo.h>
+#include "viogpu_ioctl.h"
+
+#define ALLOC_TAG   'dgoV'
+#define DLL_NAME    L"viogpud"
+
+typedef struct _PDEV {
+    HANDLE hDriver;             /* miniport handle for EngDeviceIoControl */
+    HDEV hdevEng;
+    HSURF hsurf;                /* primary surface, NULL while disabled */
+    HPALETTE hpalDefault;
+
+    ULONG ulMode;               /* miniport mode index */
+    LONG cxScreen;
+    LONG cyScreen;
+    LONG lDelta;                /* bytes per scan line */
+    PBYTE pjScreen;             /* framebuffer, mapped by the miniport */
+
+    /* Dirty-rectangle state; guarded by GDI's per-device lock. */
+    BOOL bDirty;
+    RECTL rclDirty;
+    LONGLONG llLastFlush;       /* performance-counter ticks */
+    LONGLONG llFlushInterval;
+} PDEV, *PPDEV;
+
+/* enable.c */
+BOOL bSetMode(PPDEV ppdev);
+
+/* draw.c */
+/* HOOK_SYNCHRONIZE is what makes GDI call DrvSynchronizeSurface. */
+#define FLUSH_HOOKS (HOOK_SYNCHRONIZE | \
+                     HOOK_BITBLT | HOOK_COPYBITS | HOOK_STRETCHBLT | HOOK_STRETCHBLTROP | \
+                     HOOK_PLGBLT | HOOK_TEXTOUT | HOOK_PAINT | HOOK_LINETO | \
+                     HOOK_STROKEPATH | HOOK_FILLPATH | HOOK_STROKEANDFILLPATH | \
+                     HOOK_ALPHABLEND | HOOK_TRANSPARENTBLT | HOOK_GRADIENTFILL)
+
+VOID vDirtyAll(PPDEV ppdev);
+VOID vFlush(PPDEV ppdev);
+
+/* debug.c */
+#if DBG
+VOID __cdecl DbgLog(const char *pszFormat, ...);
+#define LOG(args) DbgLog args
+#else
+#define LOG(args)
+#endif
+
+#endif /* VIOGPUD_DRIVER_H */

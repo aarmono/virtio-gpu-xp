@@ -1,9 +1,7 @@
 ; viogpu.inf
 ;
-; Installs the virtio-gpu miniport for QEMU's virtio-vga device on Windows XP.
-;
-; The display driver is the in-box framebuf.dll for now; switch
-; InstalledDisplayDrivers to viogpud once that driver exists.
+; Installs the virtio-gpu miniport (viogpu.sys) and display driver
+; (viogpud.dll) for QEMU's virtio-vga device on Windows XP.
 
 [Version]
 Signature="$CHICAGO$"
@@ -15,6 +13,7 @@ DriverVer=12/01/2026,0.1.0.0
 [DestinationDirs]
 DefaultDestDir  = 11
 viogpu.Miniport = 12
+viogpu.Display  = 11
 
 [Manufacturer]
 %Provider% = Viogpu.Mfg
@@ -23,10 +22,13 @@ viogpu.Miniport = 12
 %DeviceDesc% = viogpu, PCI\VEN_1AF4&DEV_1050
 
 [viogpu]
-CopyFiles = viogpu.Miniport
+CopyFiles = viogpu.Miniport, viogpu.Display
 
 [viogpu.Miniport]
 viogpu.sys
+
+[viogpu.Display]
+viogpud.dll
 
 [viogpu.Services]
 AddService = viogpu, 0x00000002, viogpu_Service_Inst
@@ -42,14 +44,15 @@ ServiceBinary  = %12%\viogpu.sys
 AddReg = viogpu_SoftwareDeviceSettings
 
 [viogpu_SoftwareDeviceSettings]
-HKR,, InstalledDisplayDrivers, %REG_MULTI_SZ%, framebuf
+HKR,, InstalledDisplayDrivers, %REG_MULTI_SZ%, viogpud
 HKR,, VgaCompatible,           %REG_DWORD%,    0
 
 [SourceDisksNames]
 1 = %DiskId%,,,""
 
 [SourceDisksFiles]
-viogpu.sys = 1
+viogpu.sys  = 1
+viogpud.dll = 1
 
 [Strings]
 REG_MULTI_SZ = 0x00010000

@@ -5,6 +5,8 @@ TARGETLIBS=$(TARGETLIBS) $(SDK_LIB_PATH)\libcntpr.lib
 
 MSC_WARNING_LEVEL=/W3 /WX
 
-INCLUDES=$(DDK_INC_PATH)
+INCLUDES=..\inc;$(DDK_INC_PATH)
 
-SOURCES=viogpud.c
+SOURCES=enable.c \
+        draw.c   \
+        debug.c
