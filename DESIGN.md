@@ -23,7 +23,7 @@ Tested in an XP SP3 guest under QEMU 11.1 (TCG), driven headless by keystrokes a
 | Hardware cursor (sections 5.4, 5.5, 9.4) | Working as far as the host trace shows; on-screen appearance not checked |
 | Reset and power (section 5.7) | Shutdown reset seen; full-screen text and resume not exercised |
 | Mode change at run time | Not exercised |
-| Host resize, `DrvEscape`, `viogpusvc.exe` (section 5.6) | Not started |
+| Host resize, `DrvEscape`, `viogpusvc.exe` (section 5.6) | Working: the guest follows an SDL window through standard and arbitrary sizes |
 | DirectDraw stub, video-memory sharing, `DrvResetPDEV` | Not started |
 
 ## 2. Components
@@ -32,7 +32,7 @@ Tested in an XP SP3 guest under QEMU 11.1 (TCG), driven headless by keystrokes a
 |---|---|---|---|
 | Miniport | `viogpu.sys` (on `videoprt.sys`) | Kernel, system space | PCI and virtio transport, virtqueues, interrupts, mode list, framebuffer allocation, command submission |
 | Display driver | `viogpud.dll` | Kernel, win32k session space | GDI surface, drawing hooks, dirty-rectangle accumulation, pointer shape conversion |
-| Resize helper | `viogpusvc.exe` | User mode | Calls `ChangeDisplaySettingsEx` when the host window size changes |
+| Resize helper | `viogpusvc.exe` | User mode, in the user's session (started from the `Run` key, not a service) | Calls `ChangeDisplaySettingsEx` when the host window size changes |
 
 The display driver talks to the miniport only through `EngDeviceIoControl`.
 
@@ -164,10 +164,17 @@ With `-device usb-tablet` the host pointer is absolute and the host draws the sh
 
 ### 5.6 Host resize
 
-1. Config interrupt (ISR bit 1). In the DPC, read `events_read`.
-2. If `VIRTIO_GPU_EVENT_DISPLAY` (bit 0) is set, write that bit to `events_clear`.
-3. `GET_DISPLAY_INFO`; store the new preferred size and add it to the mode list.
-4. Signal the helper, which polls a private `DrvEscape` code (or waits on an event) and calls `ChangeDisplaySettingsEx`. That arrives back as sequence 5.2.
+1. Config interrupt (ISR bit 1). The interrupt handler only sets a flag; a device start sets it too, since the size may have changed while the device was down.
+2. The helper polls every 500 ms: `ExtEscape` with a private code reaches `DrvEscape`, which sends `IOCTL_VIOGPU_GET_PREFERRED_MODE`.
+3. If the flag is set, that IOCTL reads `events_read`, writes `VIRTIO_GPU_EVENT_DISPLAY` (bit 0) to `events_clear` if it was set, and runs `GET_DISPLAY_INFO` synchronously. The size is clamped to 640×480 through 1920×1200. If it differs from the stored one, it is stored, added to the mode list and a change counter goes up.
+4. When the counter changes, the helper calls `ChangeDisplaySettingsEx` without saving to the registry. That arrives back as sequence 5.2.
+
+Deferring the work to the poll keeps `GET_DISPLAY_INFO` out of the DPC, at the cost of up to one poll interval of delay.
+
+- **Mode list:** sizes that are not standard modes go in the slots after the standard ones. With 24 modes in total, the oldest host-chosen slot is reused when the list is full, never the current mode.
+- **Mode cache:** the system caches the driver's mode list, and `ChangeDisplaySettingsEx` refused a size added since the cache was built. Before each change the helper calls `EnumDisplaySettings` with mode number `0xFFFFFF` and then 0, which makes the system ask the driver again.
+- **User's choice is kept:** the helper ignores the size that was preferred when it started and reacts only to changes, so a resolution picked in Display Properties stays until the host window is resized.
+- **Observed** with `-display sdl`: thirteen window resizes, including one too large and one too small, were each followed by the guest within the poll interval. `-display gtk` is untested.
 
 ### 5.7 Reset, text mode and power
 
@@ -203,7 +210,7 @@ Defined with `CTL_CODE(FILE_DEVICE_VIDEO, 0x800 + n, METHOD_BUFFERED, FILE_ANY_A
 | 1 | `IOCTL_VIOGPU_GET_CURSOR_BUFFER` | none | Returns the kernel address of the 64×64 buffer |
 | 2 | `IOCTL_VIOGPU_SET_CURSOR` | position, visible flag, hot spot; pixels already in the shared cursor buffer | Sequence 5.4 |
 | 3 | `IOCTL_VIOGPU_MOVE_CURSOR` | position, visible flag | Sequence 5.5 |
-| | `IOCTL_VIOGPU_GET_PREFERRED_MODE` | none | Not implemented. Returns the size from the last `GET_DISPLAY_INFO` and a change counter |
+| 4 | `IOCTL_VIOGPU_GET_PREFERRED_MODE` | none | Sequence 5.6 step 3; returns the preferred size and a change counter |
 
 ## 7. Framebuffer memory
 
@@ -246,7 +253,7 @@ Steps 3 and 4 run under one spin lock, using preallocated request and response b
 | `DrvAssertMode` | `FALSE`: reset device. `TRUE`: replay mode and cursor |
 | `DrvResetPDEV` | Not implemented. Carries cursor state across a mode change |
 | `DrvSetPointerShape`, `DrvMovePointer` | Section 9.4 |
-| `DrvEscape` | Not implemented. Private codes for the resize helper |
+| `DrvEscape` | `VIOGPU_ESCAPE_GET_PREFERRED_MODE` for the resize helper, and `QUERYESCSUPPORT` for it |
 | `DrvGetDirectDrawInfo`, `DrvEnableDirectDraw`, `DrvDisableDirectDraw` | Not implemented |
 
 `DrvSetPalette` and `DrvDitherColor` are not needed at 32bpp.

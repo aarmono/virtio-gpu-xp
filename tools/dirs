@@ -1,1 +1,2 @@
-DIRS=drvinst
+DIRS=drvinst \
+     viogpusvc

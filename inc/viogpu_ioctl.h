@@ -50,4 +50,23 @@ typedef struct _VIOGPU_CURSOR_SHAPE {
     ULONG HotY;
 } VIOGPU_CURSOR_SHAPE;
 
+/*
+ * Host resize (DESIGN.md 5.6). The miniport tracks the size the host would
+ * like the guest to use; ChangeCount goes up each time that size changes.
+ * Output: VIOGPU_PREFERRED_MODE.
+ */
+#define IOCTL_VIOGPU_GET_PREFERRED_MODE VIOGPU_CTL_CODE(4)
+
+typedef struct _VIOGPU_PREFERRED_MODE {
+    ULONG Width;
+    ULONG Height;
+    ULONG ChangeCount;
+} VIOGPU_PREFERRED_MODE;
+
+/*
+ * The same query for user mode: ExtEscape on a display DC with this code and
+ * a VIOGPU_PREFERRED_MODE output buffer. Returns a positive value on success.
+ */
+#define VIOGPU_ESCAPE_GET_PREFERRED_MODE    0x00011001
+
 #endif /* VIOGPU_IOCTL_H */

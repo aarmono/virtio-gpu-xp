@@ -14,7 +14,12 @@
  * transferred on the control queue, and UPDATE_CURSOR / MOVE_CURSOR go out
  * one at a time on the cursor queue, keeping only the latest state.
  *
- * Not here yet: host-resize handling and DirectDraw sharing.
+ * Host resize (DESIGN.md 5.6): a config interrupt only sets a flag. The next
+ * IOCTL_VIOGPU_GET_PREFERRED_MODE, polled by the resize helper through the
+ * display driver, acknowledges the event, re-reads the display info and adds
+ * the new size to the mode list.
+ *
+ * Not here yet: DirectDraw sharing.
  */
 
 #include "dderror.h"
@@ -170,7 +175,14 @@ typedef struct _VIOGPU_DEVICE_EXTENSION {
     ULONG CurrentMode;
     ULONG NumModes;
     VIOGPU_MODE Modes[VIOGPU_MAX_MODES];
-    ULONG ConfigChanges;        /* config interrupts seen; not acted on yet */
+
+    /* Host resize, DESIGN.md 5.6. */
+    BOOLEAN DisplayEventPending;    /* set by the ISR and by a device start */
+    ULONG PreferredWidth;
+    ULONG PreferredHeight;
+    ULONG PreferredChangeCount;
+    ULONG FirstCustomMode;      /* Modes[] from here on hold host-chosen sizes */
+    ULONG NextCustomMode;       /* next of those to recycle when the list is full */
     UCHAR Edid[128];
 } VIOGPU_DEVICE_EXTENSION, *PVIOGPU_DEVICE_EXTENSION;
 
@@ -401,6 +413,9 @@ ViogpuStartDevice(
     CommonWrite8(Ext, VIRTIO_COMMON_STATUS, status);
 
     Ext->QueuesLive = TRUE;
+
+    /* The host's preferred size may have changed while the device was down. */
+    Ext->DisplayEventPending = TRUE;
     ViogpuLog(("device started, status %02x\n", CommonRead8(Ext, VIRTIO_COMMON_STATUS)));
     return TRUE;
 
@@ -1133,6 +1148,111 @@ ViogpuFillModeInfo(
     Info->VideoMemoryBitmapHeight = height;
 }
 
+/* Limit a host-requested size to what the framebuffer and XP can take. */
+static VOID
+ViogpuClampSize(
+    PULONG Width,
+    PULONG Height
+    )
+{
+    if (*Width < 640) {
+        *Width = 640;
+    }
+    if (*Height < 480) {
+        *Height = 480;
+    }
+    if (*Width > VIOGPU_MAX_WIDTH) {
+        *Width = VIOGPU_MAX_WIDTH;
+    }
+    if (*Height > VIOGPU_MAX_HEIGHT) {
+        *Height = VIOGPU_MAX_HEIGHT;
+    }
+}
+
+/*
+ * Make sure a host-chosen size is in the mode list. Sizes that are not
+ * standard modes go in the slots after FirstCustomMode; when the list is
+ * full the oldest of those is reused, never the current mode.
+ */
+static VOID
+ViogpuAddCustomMode(
+    PVIOGPU_DEVICE_EXTENSION Ext,
+    ULONG Width,
+    ULONG Height
+    )
+{
+    ULONG count = VIOGPU_MAX_MODES - Ext->FirstCustomMode;
+    ULONG slot;
+    ULONG i;
+
+    for (i = 0; i < Ext->NumModes; i++) {
+        if (Ext->Modes[i].Width == Width && Ext->Modes[i].Height == Height) {
+            return;
+        }
+    }
+    if (Ext->NumModes < VIOGPU_MAX_MODES) {
+        ViogpuAddMode(Ext, Width, Height);
+        return;
+    }
+    if (count == 0) {
+        return;
+    }
+
+    slot = Ext->FirstCustomMode + Ext->NextCustomMode % count;
+    Ext->NextCustomMode++;
+    if (slot == Ext->CurrentMode) {
+        if (count == 1) {
+            return;
+        }
+        slot = Ext->FirstCustomMode + Ext->NextCustomMode % count;
+        Ext->NextCustomMode++;
+    }
+    Ext->Modes[slot].Width = (USHORT)Width;
+    Ext->Modes[slot].Height = (USHORT)Height;
+}
+
+/*
+ * DESIGN.md 5.6 steps 1 to 3, deferred from the interrupt to the next query:
+ * acknowledge a display event, re-read the display info, and record the size.
+ * Passive level, from HwStartIO.
+ */
+static VOID
+ViogpuRefreshPreferredMode(
+    PVIOGPU_DEVICE_EXTENSION Ext
+    )
+{
+    ULONG width = 0;
+    ULONG height = 0;
+
+    if (!Ext->DisplayEventPending || !Ext->QueuesLive) {
+        return;
+    }
+
+    /* Clear the flag first so that an event arriving now is not lost. */
+    Ext->DisplayEventPending = FALSE;
+    if (Ext->DeviceCfg != NULL &&
+        (VideoPortReadRegisterUlong((PULONG)(Ext->DeviceCfg + VIRTIO_GPU_CFG_EVENTS_READ)) &
+         VIRTIO_GPU_EVENT_DISPLAY) != 0) {
+        VideoPortWriteRegisterUlong((PULONG)(Ext->DeviceCfg + VIRTIO_GPU_CFG_EVENTS_CLEAR),
+                                    VIRTIO_GPU_EVENT_DISPLAY);
+    }
+
+    if (!ViogpuGetDisplayInfo(Ext, &width, &height)) {
+        return;
+    }
+    ViogpuClampSize(&width, &height);
+    if (width == Ext->PreferredWidth && height == Ext->PreferredHeight) {
+        return;
+    }
+
+    Ext->PreferredWidth = width;
+    Ext->PreferredHeight = height;
+    Ext->PreferredChangeCount++;
+    ViogpuAddCustomMode(Ext, width, height);
+    ViogpuLog(("host preferred size now %ux%u (change %u)\n",
+               width, height, Ext->PreferredChangeCount));
+}
+
 /* DESIGN.md 5.2. */
 static VP_STATUS
 ViogpuSetMode(
@@ -1436,6 +1556,9 @@ ViogpuFindAdapter(
 
     if (ViogpuGetDisplayInfo(ext, &width, &height)) {
         ViogpuLog(("host preferred size %ux%u\n", width, height));
+        ViogpuClampSize(&width, &height);
+        ext->PreferredWidth = width;
+        ext->PreferredHeight = height;
         ViogpuAddMode(ext, width, height);
     }
     if (ext->EdidNegotiated) {
@@ -1445,6 +1568,7 @@ ViogpuFindAdapter(
     for (i = 0; i < sizeof(ViogpuStandardModes) / sizeof(ViogpuStandardModes[0]); i++) {
         ViogpuAddMode(ext, ViogpuStandardModes[i].Width, ViogpuStandardModes[i].Height);
     }
+    ext->FirstCustomMode = ext->NumModes;
 
     /* Not VGA compatible as far as videoprt is concerned; vga.sys keeps text mode. */
     ConfigInfo->VdmPhysicalVideoMemoryAddress.QuadPart = 0;
@@ -1490,7 +1614,8 @@ ViogpuInterrupt(
         return FALSE;
     }
     if (isr & VIRTIO_ISR_CONFIG) {
-        ext->ConfigChanges++;
+        /* Picked up by the next IOCTL_VIOGPU_GET_PREFERRED_MODE. */
+        ext->DisplayEventPending = TRUE;
     }
     if ((isr & VIRTIO_ISR_QUEUE) && ext->Lock != NULL) {
         VideoPortQueueDpc(ext, ViogpuDpc, NULL);
@@ -1690,6 +1815,22 @@ ViogpuStartIO(
         if (left < right && top < bottom) {
             ViogpuQueueFlush(ext, left, top, right, bottom);
         }
+        status = NO_ERROR;
+        break;
+    }
+
+    case IOCTL_VIOGPU_GET_PREFERRED_MODE: {
+        VIOGPU_PREFERRED_MODE *out = RequestPacket->OutputBuffer;
+
+        if (RequestPacket->OutputBufferLength < sizeof(*out)) {
+            status = ERROR_INSUFFICIENT_BUFFER;
+            break;
+        }
+        ViogpuRefreshPreferredMode(ext);
+        out->Width = ext->PreferredWidth;
+        out->Height = ext->PreferredHeight;
+        out->ChangeCount = ext->PreferredChangeCount;
+        information = sizeof(*out);
         status = NO_ERROR;
         break;
     }

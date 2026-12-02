@@ -1,7 +1,7 @@
 /*
  * Driver, PDEV, mode and surface management. DESIGN.md sections 9.1 and 9.2.
  *
- * Not here yet: DrvResetPDEV, DrvEscape for the resize helper, DirectDraw.
+ * Not here yet: DrvResetPDEV, DirectDraw.
  */
 
 #include "driver.h"
@@ -14,6 +14,7 @@ static const DRVFN gadrvfn[] = {
     { INDEX_DrvDisableSurface,      (PFN)DrvDisableSurface      },
     { INDEX_DrvAssertMode,          (PFN)DrvAssertMode          },
     { INDEX_DrvGetModes,            (PFN)DrvGetModes            },
+    { INDEX_DrvEscape,              (PFN)DrvEscape              },
     { INDEX_DrvSetPointerShape,     (PFN)DrvSetPointerShape     },
     { INDEX_DrvMovePointer,         (PFN)DrvMovePointer         },
     { INDEX_DrvBitBlt,              (PFN)DrvBitBlt              },
@@ -347,6 +348,45 @@ DrvDisablePDEV(
 
     EngDeletePalette(ppdev->hpalDefault);
     EngFreeMem(ppdev);
+}
+
+/* ---- Escape ------------------------------------------------------------- */
+
+/*
+ * The resize helper's way in from user mode (DESIGN.md 5.6): ExtEscape with
+ * VIOGPU_ESCAPE_GET_PREFERRED_MODE returns the miniport's preferred size.
+ */
+ULONG
+DrvEscape(
+    SURFOBJ *pso,
+    ULONG iEsc,
+    ULONG cjIn,
+    PVOID pvIn,
+    ULONG cjOut,
+    PVOID pvOut
+    )
+{
+    PPDEV ppdev = (PPDEV)pso->dhpdev;
+    VIOGPU_PREFERRED_MODE preferred;
+    ULONG cjReturned;
+
+    switch (iEsc) {
+    case QUERYESCSUPPORT:
+        return cjIn >= sizeof(ULONG) && pvIn != NULL &&
+               *(ULONG *)pvIn == VIOGPU_ESCAPE_GET_PREFERRED_MODE;
+
+    case VIOGPU_ESCAPE_GET_PREFERRED_MODE:
+        if (cjOut < sizeof(preferred) || pvOut == NULL ||
+            EngDeviceIoControl(ppdev->hDriver, IOCTL_VIOGPU_GET_PREFERRED_MODE, NULL, 0,
+                               &preferred, sizeof(preferred), &cjReturned) != 0) {
+            return 0;
+        }
+        memcpy(pvOut, &preferred, sizeof(preferred));
+        return 1;
+
+    default:
+        return 0;
+    }
 }
 
 /* ---- Surface ------------------------------------------------------------ */

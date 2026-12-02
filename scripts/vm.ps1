@@ -100,6 +100,7 @@ switch ($Mode) {
         New-Item -ItemType Directory -Force $out | Out-Null
         foreach ($f in "miniport\viogpu.inf",
                        "tools\drvinst\obj${Config}_wxp_x86\i386\drvinst.exe",
+                       "tools\viogpusvc\obj${Config}_wxp_x86\i386\viogpusvc.exe",
                        "miniport\obj${Config}_wxp_x86\i386\viogpu.sys",
                        "miniport\obj${Config}_wxp_x86\i386\viogpu.pdb",
                        "display\obj${Config}_wxp_x86\i386\viogpud.dll",

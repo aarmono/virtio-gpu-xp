@@ -1,0 +1,13 @@
+TARGETNAME=viogpusvc
+TARGETTYPE=PROGRAM
+
+UMTYPE=windows
+UMENTRY=winmain
+USE_MSVCRT=1
+
+INCLUDES=..\..\inc
+
+TARGETLIBS=$(SDK_LIB_PATH)\user32.lib \
+           $(SDK_LIB_PATH)\gdi32.lib
+
+SOURCES=viogpusvc.c
