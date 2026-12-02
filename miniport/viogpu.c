@@ -10,7 +10,11 @@
  * section 8). Bring-up and mode-set commands are synchronous: submit, kick,
  * and poll with the lock held.
  *
- * Not here yet: the cursor queue, host-resize handling and DirectDraw sharing.
+ * The hardware cursor (DESIGN.md 5.4, 5.5) is asynchronous too: a shape is
+ * transferred on the control queue, and UPDATE_CURSOR / MOVE_CURSOR go out
+ * one at a time on the cursor queue, keeping only the latest state.
+ *
+ * Not here yet: host-resize handling and DirectDraw sharing.
  */
 
 #include "dderror.h"
@@ -52,19 +56,30 @@ C_ASSERT(VIOGPU_FB_BYTES % VIOGPU_PAGE_SIZE == 0);
  * the framebuffer's backing entry array.
  */
 #define VIOGPU_ENTRY_OFFSET     ((VIOGPU_NUM_QUEUES + 1) * VIOGPU_PAGE_SIZE)
-#define VIOGPU_DMA_BYTES        (VIOGPU_ENTRY_OFFSET + VIOGPU_ENTRY_BYTES)
+#define VIOGPU_ENTRY_PAGES      ((VIOGPU_ENTRY_BYTES + VIOGPU_PAGE_SIZE - 1) / VIOGPU_PAGE_SIZE)
+
+/* The cursor shape buffer follows, so it is contiguous and page aligned. */
+#define VIOGPU_CURSOR_RESOURCE  2
+#define VIOGPU_CURSOR_BYTES     (VIOGPU_CURSOR_SIZE * VIOGPU_CURSOR_SIZE * 4)
+#define VIOGPU_CURSOR_OFFSET    (VIOGPU_ENTRY_OFFSET + VIOGPU_ENTRY_PAGES * VIOGPU_PAGE_SIZE)
+#define VIOGPU_DMA_BYTES        (VIOGPU_CURSOR_OFFSET + VIOGPU_CURSOR_BYTES)
 #define VIOGPU_CMD_OFFSET       0
 #define VIOGPU_CMD_BYTES        256
 #define VIOGPU_RESP_OFFSET      VIOGPU_CMD_BYTES
 #define VIOGPU_RESP_BYTES       sizeof(VIRTIO_GPU_RESP_EDID)
 C_ASSERT(VIOGPU_RESP_OFFSET + VIOGPU_RESP_BYTES <= VIOGPU_PAGE_SIZE);
 
-/* The asynchronous flush pair has its own buffers in the same page. */
+/* The asynchronous requests have their own buffers in the same page. */
 #define VIOGPU_FLUSH_OFFSET     2048
 #define VIOGPU_TRANSFER_CMD     0
 #define VIOGPU_TRANSFER_RESP    64
 #define VIOGPU_FLUSH_CMD        128
 #define VIOGPU_FLUSH_RESP       192
+#define VIOGPU_CURSOR_XFER_CMD  256     /* control queue: cursor shape transfer */
+#define VIOGPU_CURSOR_XFER_RESP 320
+#define VIOGPU_CURSOR_ENTRY     384     /* the cursor resource's backing entry */
+#define VIOGPU_CURSOR_CMD       448     /* cursor queue: UPDATE_CURSOR / MOVE_CURSOR */
+C_ASSERT(VIOGPU_FLUSH_OFFSET + VIOGPU_CURSOR_CMD + sizeof(VIRTIO_GPU_UPDATE_CURSOR) <= VIOGPU_PAGE_SIZE);
 C_ASSERT(VIOGPU_RESP_OFFSET + VIOGPU_RESP_BYTES <= VIOGPU_FLUSH_OFFSET);
 
 /*
@@ -74,6 +89,7 @@ C_ASSERT(VIOGPU_RESP_OFFSET + VIOGPU_RESP_BYTES <= VIOGPU_FLUSH_OFFSET);
 #define VIOGPU_DESC_SYNC        0       /* 0..2: synchronous command */
 #define VIOGPU_DESC_TRANSFER    3       /* 3..4: flush pair, TRANSFER_TO_HOST_2D */
 #define VIOGPU_DESC_FLUSH       5       /* 5..6: flush pair, RESOURCE_FLUSH */
+#define VIOGPU_DESC_CURSOR_XFER 7       /* 7..8: cursor shape TRANSFER_TO_HOST_2D */
 
 /* 20 us stalls; about two seconds before a command is declared lost. */
 #define VIOGPU_POLL_STALL_US    20
@@ -123,6 +139,23 @@ typedef struct _VIOGPU_DEVICE_EXTENSION {
     VIOGPU_RECT Pending;
     ULONG FlushRequests;
     ULONG FlushSubmits;
+
+    /* Hardware cursor, DESIGN.md 5.4 and 5.5. All guarded by Lock. */
+    PUCHAR CursorBuffer;        /* 64x64 BGRA, written by the display driver */
+    ULONGLONG CursorBufferPa;
+    BOOLEAN CursorResourceCreated;
+    BOOLEAN CursorShapeValid;   /* the display driver has set a shape */
+    BOOLEAN CursorShapeDirty;   /* CursorBuffer is newer than the host's copy */
+    BOOLEAN CursorShapeOnHost;  /* at least one transfer has completed */
+    BOOLEAN CursorTransferInFlight;
+    BOOLEAN CursorQueueInFlight;
+    BOOLEAN CursorUpdatePending;    /* shape or visibility changed */
+    BOOLEAN CursorMovePending;
+    BOOLEAN CursorVisible;
+    LONG CursorX;               /* hot spot position on screen */
+    LONG CursorY;
+    ULONG CursorHotX;
+    ULONG CursorHotY;
 
     PUCHAR FrameBuffer;
     VIRTIO_GPU_MEM_ENTRY *Entries;  /* physical runs backing FrameBuffer */
@@ -230,6 +263,14 @@ ViogpuResetDevice(
     Ext->FlushInFlight = FALSE;
     Ext->PendingValid = FALSE;
 
+    /* The host forgets the cursor; CursorShapeValid lets mode set replay it. */
+    Ext->CursorResourceCreated = FALSE;
+    Ext->CursorShapeOnHost = FALSE;
+    Ext->CursorTransferInFlight = FALSE;
+    Ext->CursorQueueInFlight = FALSE;
+    Ext->CursorUpdatePending = FALSE;
+    Ext->CursorMovePending = FALSE;
+
     if (Ext->CommonCfg == NULL) {
         return;
     }
@@ -287,8 +328,8 @@ ViogpuSetupQueue(
     q->Avail = (volatile VRING_AVAIL *)(page + VIOGPU_AVAIL_OFFSET);
     q->Used = (volatile VRING_USED *)(page + VIOGPU_USED_OFFSET);
 
-    /* The control queue completes through the DPC; the cursor queue is unused. */
-    q->Avail->Flags = (USHORT)(Index == VIRTIO_GPU_QUEUE_CONTROL ? 0 : VRING_AVAIL_F_NO_INTERRUPT);
+    /* Both queues complete through the DPC, so leave interrupts enabled. */
+    q->Avail->Flags = 0;
 
     notifyOffset = (ULONG)CommonRead16(Ext, VIRTIO_COMMON_Q_NOFF) * Ext->NotifyOffMultiplier;
     if (notifyOffset + sizeof(USHORT) > Ext->NotifyCfgLength) {
@@ -455,10 +496,158 @@ ViogpuCheckFlushResponse(
     }
 }
 
+/* ---- Hardware cursor ---------------------------------------------------- */
+
 /*
- * Take completions off the control queue. Lock held. Called from the DPC and
- * from the synchronous-command poll loop, which runs with the lock held and
- * so cannot rely on the DPC.
+ * Send the next cursor command if the cursor queue is free: UPDATE_CURSOR if
+ * the shape or visibility changed, else MOVE_CURSOR if only the position did.
+ * One command is in flight at a time and only the latest state is kept.
+ * Lock held.
+ */
+static VOID
+ViogpuKickCursor(
+    PVIOGPU_DEVICE_EXTENSION Ext
+    )
+{
+    VIOGPU_QUEUE *q = &Ext->Queue[VIRTIO_GPU_QUEUE_CURSOR];
+    VIRTIO_GPU_UPDATE_CURSOR *cmd =
+        (VIRTIO_GPU_UPDATE_CURSOR *)(Ext->FlushBuf + VIOGPU_CURSOR_CMD);
+    BOOLEAN visible;
+    USHORT availIdx;
+
+    if (!Ext->QueuesLive || !Ext->ModeActive || Ext->CursorQueueInFlight ||
+        (!Ext->CursorUpdatePending && !Ext->CursorMovePending)) {
+        return;
+    }
+
+    /* Never show pixels the host has not been given yet. */
+    visible = (BOOLEAN)(Ext->CursorVisible && Ext->CursorShapeOnHost);
+
+    VideoPortZeroMemory(cmd, sizeof(*cmd));
+    cmd->Hdr.Type = Ext->CursorUpdatePending ? VIRTIO_GPU_CMD_UPDATE_CURSOR
+                                             : VIRTIO_GPU_CMD_MOVE_CURSOR;
+    cmd->Pos.ScanoutId = 0;
+    /* The device positions the image's top-left corner, not the hot spot. */
+    cmd->Pos.X = (ULONG)(Ext->CursorX - (LONG)Ext->CursorHotX);
+    cmd->Pos.Y = (ULONG)(Ext->CursorY - (LONG)Ext->CursorHotY);
+    cmd->ResourceId = visible ? VIOGPU_CURSOR_RESOURCE : 0;
+    cmd->HotX = Ext->CursorHotX;
+    cmd->HotY = Ext->CursorHotY;
+    Ext->CursorUpdatePending = FALSE;
+    Ext->CursorMovePending = FALSE;
+
+    /* The device writes no response on this queue, so one descriptor. */
+    q->Desc[0].Addr = Ext->FlushBufPa + VIOGPU_CURSOR_CMD;
+    q->Desc[0].Len = sizeof(*cmd);
+    q->Desc[0].Flags = 0;
+    q->Desc[0].Next = 0;
+
+    availIdx = q->Avail->Idx;
+    q->Avail->Ring[availIdx % q->Size] = 0;
+    q->Avail->Idx = (USHORT)(availIdx + 1);
+    VideoPortWriteRegisterUshort(q->Notify, q->Index);
+
+    Ext->CursorQueueInFlight = TRUE;
+}
+
+/*
+ * Copy the cursor buffer to the host resource (control queue). UPDATE_CURSOR
+ * follows from the completion, because the two queues are not ordered
+ * relative to each other. Lock held; no cursor transfer in flight.
+ */
+static VOID
+ViogpuSubmitCursorTransfer(
+    PVIOGPU_DEVICE_EXTENSION Ext
+    )
+{
+    VIOGPU_QUEUE *q = &Ext->Queue[VIRTIO_GPU_QUEUE_CONTROL];
+    VIRTIO_GPU_TRANSFER_TO_HOST_2D *transfer =
+        (VIRTIO_GPU_TRANSFER_TO_HOST_2D *)(Ext->FlushBuf + VIOGPU_CURSOR_XFER_CMD);
+    USHORT availIdx;
+
+    /* Left dirty if it cannot go now; mode set replays it. */
+    if (!Ext->QueuesLive || !Ext->ModeActive || !Ext->CursorResourceCreated) {
+        return;
+    }
+
+    VideoPortZeroMemory(transfer, sizeof(*transfer));
+    transfer->Hdr.Type = VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D;
+    transfer->Rect.Width = VIOGPU_CURSOR_SIZE;
+    transfer->Rect.Height = VIOGPU_CURSOR_SIZE;
+    transfer->ResourceId = VIOGPU_CURSOR_RESOURCE;
+
+    q->Desc[VIOGPU_DESC_CURSOR_XFER].Addr = Ext->FlushBufPa + VIOGPU_CURSOR_XFER_CMD;
+    q->Desc[VIOGPU_DESC_CURSOR_XFER].Len = sizeof(*transfer);
+    q->Desc[VIOGPU_DESC_CURSOR_XFER].Flags = VRING_DESC_F_NEXT;
+    q->Desc[VIOGPU_DESC_CURSOR_XFER].Next = VIOGPU_DESC_CURSOR_XFER + 1;
+    q->Desc[VIOGPU_DESC_CURSOR_XFER + 1].Addr = Ext->FlushBufPa + VIOGPU_CURSOR_XFER_RESP;
+    q->Desc[VIOGPU_DESC_CURSOR_XFER + 1].Len = sizeof(VIRTIO_GPU_CTRL_HDR);
+    q->Desc[VIOGPU_DESC_CURSOR_XFER + 1].Flags = VRING_DESC_F_WRITE;
+    q->Desc[VIOGPU_DESC_CURSOR_XFER + 1].Next = 0;
+
+    availIdx = q->Avail->Idx;
+    q->Avail->Ring[availIdx % q->Size] = VIOGPU_DESC_CURSOR_XFER;
+    q->Avail->Idx = (USHORT)(availIdx + 1);
+    VideoPortWriteRegisterUshort(q->Notify, q->Index);
+
+    Ext->CursorShapeDirty = FALSE;
+    Ext->CursorTransferInFlight = TRUE;
+}
+
+/* IOCTL_VIOGPU_SET_CURSOR: the display driver has written a new shape. */
+static VOID
+ViogpuSetCursor(
+    PVIOGPU_DEVICE_EXTENSION Ext,
+    const VIOGPU_CURSOR_SHAPE *Shape
+    )
+{
+    UCHAR irql;
+
+    VideoPortAcquireSpinLock(Ext, Ext->Lock, &irql);
+    Ext->CursorX = Shape->Pos.X;
+    Ext->CursorY = Shape->Pos.Y;
+    Ext->CursorVisible = (BOOLEAN)(Shape->Pos.Visible != 0);
+    Ext->CursorHotX = Shape->HotX;
+    Ext->CursorHotY = Shape->HotY;
+    Ext->CursorShapeValid = TRUE;
+    Ext->CursorShapeDirty = TRUE;
+    if (!Ext->CursorTransferInFlight) {
+        ViogpuSubmitCursorTransfer(Ext);
+    }
+    VideoPortReleaseSpinLock(Ext, Ext->Lock, irql);
+}
+
+/* IOCTL_VIOGPU_MOVE_CURSOR: new position, or show/hide. */
+static VOID
+ViogpuMoveCursor(
+    PVIOGPU_DEVICE_EXTENSION Ext,
+    const VIOGPU_CURSOR_POS *Pos
+    )
+{
+    BOOLEAN visible = (BOOLEAN)(Pos->Visible != 0);
+    UCHAR irql;
+
+    VideoPortAcquireSpinLock(Ext, Ext->Lock, &irql);
+    if (visible != Ext->CursorVisible) {
+        Ext->CursorVisible = visible;
+        Ext->CursorUpdatePending = TRUE;
+    } else {
+        Ext->CursorMovePending = TRUE;
+    }
+    if (visible) {
+        Ext->CursorX = Pos->X;
+        Ext->CursorY = Pos->Y;
+    }
+    ViogpuKickCursor(Ext);
+    VideoPortReleaseSpinLock(Ext, Ext->Lock, irql);
+}
+
+/* ---- Completion --------------------------------------------------------- */
+
+/*
+ * Take completions off both queues. Lock held. Called from the DPC and from
+ * the synchronous-command poll loop, which runs with the lock held and so
+ * cannot rely on the DPC.
  */
 static VOID
 ViogpuDrain(
@@ -493,10 +682,30 @@ ViogpuDrain(
             }
             break;
 
+        case VIOGPU_DESC_CURSOR_XFER:
+            /* The host has the pixels; now it may be told to use them. */
+            ViogpuCheckFlushResponse(Ext, VIOGPU_CURSOR_XFER_RESP);
+            Ext->CursorTransferInFlight = FALSE;
+            Ext->CursorShapeOnHost = TRUE;
+            Ext->CursorUpdatePending = TRUE;
+            if (Ext->CursorShapeDirty) {
+                ViogpuSubmitCursorTransfer(Ext);
+            }
+            ViogpuKickCursor(Ext);
+            break;
+
         default:
             ViogpuLog(("unexpected used id %u\n", id));
             break;
         }
+    }
+
+    /* Cursor queue: one command at a time, so any completion frees it. */
+    q = &Ext->Queue[VIRTIO_GPU_QUEUE_CURSOR];
+    if (q->LastUsed != q->Used->Idx) {
+        q->LastUsed = q->Used->Idx;
+        Ext->CursorQueueInFlight = FALSE;
+        ViogpuKickCursor(Ext);
     }
 }
 
@@ -644,9 +853,7 @@ ViogpuSubmitEx(
      * that also completes (and resubmits) any flush pair sharing the queue.
      */
     for (i = 0; ; i++) {
-        if (QueueIndex == VIRTIO_GPU_QUEUE_CONTROL) {
-            ViogpuDrain(Ext);
-        }
+        ViogpuDrain(Ext);
         if (Ext->SyncDone) {
             break;
         }
@@ -656,6 +863,8 @@ ViogpuSubmitEx(
             Ext->ModeActive = FALSE;
             Ext->FlushInFlight = FALSE;
             Ext->PendingValid = FALSE;
+            Ext->CursorTransferInFlight = FALSE;
+            Ext->CursorQueueInFlight = FALSE;
             ViogpuLog(("command %04x timed out\n", cmd->Type));
             return FALSE;
         }
@@ -778,11 +987,13 @@ ViogpuResourceIdCommand(
     return ok;
 }
 
-/* Attach the whole framebuffer allocation as the resource's backing. */
+/* Attach guest memory, described by an entry array, as a resource's backing. */
 static BOOLEAN
 ViogpuAttachBacking(
     PVIOGPU_DEVICE_EXTENSION Ext,
-    ULONG ResourceId
+    ULONG ResourceId,
+    ULONGLONG EntriesPa,
+    ULONG NumEntries
     )
 {
     VIRTIO_GPU_RESOURCE_ATTACH_BACKING *cmd;
@@ -791,9 +1002,9 @@ ViogpuAttachBacking(
 
     cmd = ViogpuBegin(Ext, VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING, sizeof(*cmd), &irql);
     cmd->ResourceId = ResourceId;
-    cmd->NrEntries = Ext->NumEntries;
-    ok = ViogpuSubmitEx(Ext, VIRTIO_GPU_QUEUE_CONTROL, sizeof(*cmd), Ext->EntriesPa,
-                        Ext->NumEntries * sizeof(VIRTIO_GPU_MEM_ENTRY),
+    cmd->NrEntries = NumEntries;
+    ok = ViogpuSubmitEx(Ext, VIRTIO_GPU_QUEUE_CONTROL, sizeof(*cmd), EntriesPa,
+                        NumEntries * sizeof(VIRTIO_GPU_MEM_ENTRY),
                         sizeof(VIRTIO_GPU_CTRL_HDR), VIRTIO_GPU_RESP_OK_NODATA);
     ViogpuEnd(Ext, irql);
     return ok;
@@ -969,15 +1180,45 @@ ViogpuSetMode(
     }
     Ext->ResourceCreated = TRUE;
 
-    if (!ViogpuAttachBacking(Ext, VIOGPU_FB_RESOURCE) ||
+    if (!ViogpuAttachBacking(Ext, VIOGPU_FB_RESOURCE, Ext->EntriesPa, Ext->NumEntries) ||
         !ViogpuSetScanout(Ext, VIOGPU_FB_RESOURCE, width, height) ||
         !ViogpuFlushRect(Ext, 0, 0, width, height, width * 4)) {
         return ERROR_INVALID_FUNCTION;
     }
 
+    /*
+     * The cursor resource (DESIGN.md 5.4) is created once per device start.
+     * Failure only costs the hardware cursor, so the mode set still succeeds.
+     */
+    if (!Ext->CursorResourceCreated) {
+        VIRTIO_GPU_MEM_ENTRY *entry =
+            (VIRTIO_GPU_MEM_ENTRY *)(Ext->FlushBuf + VIOGPU_CURSOR_ENTRY);
+
+        entry->Addr = Ext->CursorBufferPa;
+        entry->Length = VIOGPU_CURSOR_BYTES;
+        entry->Padding = 0;
+        if (ViogpuResourceCreate2d(Ext, VIOGPU_CURSOR_RESOURCE, VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM,
+                                   VIOGPU_CURSOR_SIZE, VIOGPU_CURSOR_SIZE) &&
+            ViogpuAttachBacking(Ext, VIOGPU_CURSOR_RESOURCE,
+                                Ext->FlushBufPa + VIOGPU_CURSOR_ENTRY, 1)) {
+            Ext->CursorResourceCreated = TRUE;
+        } else {
+            ViogpuLog(("cursor resource creation failed\n"));
+        }
+    }
+
     VideoPortAcquireSpinLock(Ext, Ext->Lock, &irql);
     Ext->CurrentMode = Index;
     Ext->ModeActive = TRUE;
+
+    /* Replay the cursor: a reset lost it, and requests may have been held. */
+    if (Ext->CursorShapeValid && !Ext->CursorShapeOnHost) {
+        Ext->CursorShapeDirty = TRUE;
+    }
+    if (Ext->CursorShapeDirty && !Ext->CursorTransferInFlight) {
+        ViogpuSubmitCursorTransfer(Ext);
+    }
+    ViogpuKickCursor(Ext);
     VideoPortReleaseSpinLock(Ext, Ext->Lock, irql);
     ViogpuLog(("mode %u active\n", Index));
     return NO_ERROR;
@@ -1176,6 +1417,9 @@ ViogpuFindAdapter(
     ext->RespPa = ext->DmaPa + VIOGPU_NUM_QUEUES * VIOGPU_PAGE_SIZE + VIOGPU_RESP_OFFSET;
     ext->FlushBuf = ext->Dma + VIOGPU_NUM_QUEUES * VIOGPU_PAGE_SIZE + VIOGPU_FLUSH_OFFSET;
     ext->FlushBufPa = ext->DmaPa + VIOGPU_NUM_QUEUES * VIOGPU_PAGE_SIZE + VIOGPU_FLUSH_OFFSET;
+    ext->CursorBuffer = ext->Dma + VIOGPU_CURSOR_OFFSET;
+    ext->CursorBufferPa = ext->DmaPa + VIOGPU_CURSOR_OFFSET;
+    VideoPortZeroMemory(ext->CursorBuffer, VIOGPU_CURSOR_BYTES);
     ext->CurrentMode = VIOGPU_NO_MODE;
     ext->Entries = (VIRTIO_GPU_MEM_ENTRY *)(ext->Dma + VIOGPU_ENTRY_OFFSET);
     ext->EntriesPa = ext->DmaPa + VIOGPU_ENTRY_OFFSET;
@@ -1449,6 +1693,38 @@ ViogpuStartIO(
         status = NO_ERROR;
         break;
     }
+
+    case IOCTL_VIOGPU_GET_CURSOR_BUFFER: {
+        PVOID *out = RequestPacket->OutputBuffer;
+
+        if (RequestPacket->OutputBufferLength < sizeof(*out)) {
+            status = ERROR_INSUFFICIENT_BUFFER;
+            break;
+        }
+        /* Nonpaged system memory, like the framebuffer. */
+        *out = ext->CursorBuffer;
+        information = sizeof(*out);
+        status = NO_ERROR;
+        break;
+    }
+
+    case IOCTL_VIOGPU_SET_CURSOR:
+        if (RequestPacket->InputBufferLength < sizeof(VIOGPU_CURSOR_SHAPE)) {
+            status = ERROR_INSUFFICIENT_BUFFER;
+            break;
+        }
+        ViogpuSetCursor(ext, RequestPacket->InputBuffer);
+        status = NO_ERROR;
+        break;
+
+    case IOCTL_VIOGPU_MOVE_CURSOR:
+        if (RequestPacket->InputBufferLength < sizeof(VIOGPU_CURSOR_POS)) {
+            status = ERROR_INSUFFICIENT_BUFFER;
+            break;
+        }
+        ViogpuMoveCursor(ext, RequestPacket->InputBuffer);
+        status = NO_ERROR;
+        break;
 
     case IOCTL_VIDEO_GET_CHILD_STATE: {
         PULONG out = RequestPacket->OutputBuffer;

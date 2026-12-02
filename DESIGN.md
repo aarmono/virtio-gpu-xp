@@ -1,6 +1,6 @@
 # virtio-gpu XPDM driver for Windows XP: design
 
-2026-12-01 · Status: draft for review
+2026-12-01 · Status: partly implemented; section 1.1 says what exists
 
 ## 1. Summary
 
@@ -10,7 +10,21 @@ A two-part XPDM driver (video miniport plus GDI display driver) that drives QEMU
 
 **Out of scope:** 3D (virgl), 8/16bpp modes, multi-monitor, XP x64, blob resources.
 
-Wire-format numbers below are from memory of the virtio 1.2 spec (section 5.7) and Linux's `include/uapi/linux/virtio_gpu.h`. Copy the constants and structs from that header (it is BSD-licensed) instead of retyping them from this document. Items marked **Verify** are behaviours I have not confirmed against QEMU source or a running guest.
+Wire-format numbers below are from memory of the virtio 1.2 spec (section 5.7) and Linux's `include/uapi/linux/virtio_gpu.h`. The implementation's `miniport/virtio_gpu.h` was written from this document, not copied from that header; its struct sizes are asserted at compile time and the commands it uses are accepted by QEMU 11.1. Items marked **Verify** are behaviours not yet confirmed against QEMU source or a running guest.
+
+### 1.1 Implementation status
+
+Tested in an XP SP3 guest under QEMU 11.1 (TCG), driven headless by keystrokes and absolute mouse events, with QEMU's `virtio_gpu_update_cursor` trace and a port-0xE9 debug log as evidence.
+
+| Area | State |
+|---|---|
+| Transport, bring-up, mode list, mode set (sections 3, 5.1, 5.2) | Working |
+| Drawing hooks and flush (sections 5.3, 8, 9.3) | Working; coalescing under load not yet observed |
+| Hardware cursor (sections 5.4, 5.5, 9.4) | Working as far as the host trace shows; on-screen appearance not checked |
+| Reset and power (section 5.7) | Shutdown reset seen; full-screen text and resume not exercised |
+| Mode change at run time | Not exercised |
+| Host resize, `DrvEscape`, `viogpusvc.exe` (section 5.6) | Not started |
+| DirectDraw stub, video-memory sharing, `DrvResetPDEV` | Not started |
 
 ## 2. Components
 
@@ -37,7 +51,9 @@ The display driver talks to the miniport only through `EngDeviceIoControl`.
 - **Interrupts:** INTx only (XP has no MSI-X). The line may be shared: `HwInterrupt` reads ISR status, returns `FALSE` if it is zero, otherwise queues a DPC. Bit 0 means a queue has used buffers; bit 1 means a config change.
 - **Virtqueues:** split rings only. Queue 0 is `controlq`, queue 1 is `cursorq`.
 - **Features to accept:** `VIRTIO_F_VERSION_1` (bit 32) and `VIRTIO_GPU_F_EDID` (bit 1). Do not accept `VIRTIO_GPU_F_VIRGL`, indirect descriptors or event-index; none are needed and each adds code.
-- **Reusable code:** the `VirtIO` library in older `kvm-guest-drivers-windows` trees implements the modern transport behind an OS-callback table. It needs a shim over videoprt (`VideoPortGetBusData`, `VideoPortGetAccessRanges`, `VideoPortGetDeviceBase`, spin locks, contiguous allocation).
+- **Transport code:** written directly against videoprt (`VideoPortGetBusData`, `VideoPortGetAccessRanges`, `VideoPortGetDeviceBase`); the `VirtIO` library from `kvm-guest-drivers-windows` is not used. The one import outside videoprt is `MmGetPhysicalAddress` from `ntoskrnl.exe`, since videoprt has no call that returns a physical address for RAM.
+- **Observed layout (QEMU 11.1):** BAR0 is the 8 MB VGA framebuffer, BAR2 (64-bit, 16 KB) holds all four virtio structures (common at `0x1000`, ISR at `0x1800`, device at `0x2000`, notify at `0x3000`), and BAR4 is 4 KB. Device features read `0x00000101:0x30000002`.
+- **Queue size:** the driver shrinks each queue to at most 64 entries so that a ring fits in one page.
 
 ## 4. Wire format
 
@@ -75,11 +91,15 @@ Errors are `0x1200`–`0x1205` (unspecified, out of memory, invalid scanout, inv
 
 **Resource IDs:** chosen by the guest, nonzero. Use 1 for the framebuffer and 2 for the cursor.
 
-**Descriptor layout:** one device-readable descriptor for the request (two for `ATTACH_BACKING` if the entry array is separate), then one device-writable descriptor for the response. The descriptor head index maps back to the request, so fences are unnecessary.
+**Descriptor layout:** on `controlq`, one device-readable descriptor for the request (two for `ATTACH_BACKING`, whose entry array is separate), then one device-writable descriptor for the response. Descriptors are assigned statically per request type (synchronous command, flush pair, cursor transfer), so the head index in a used-ring entry says which request completed and fences are unnecessary.
+
+On `cursorq` the driver sends a single device-readable descriptor with no response buffer, despite the response column above. That follows memory of how QEMU and Linux treat that queue, and QEMU accepts it. **Verify** against `virtio_gpu_handle_cursor`.
 
 ## 5. Command sequences
 
-### 5.1 Device bring-up (`HwFindAdapter` / `HwInitialize`)
+### 5.1 Device bring-up (`HwFindAdapter`)
+
+All of this runs in `HwFindAdapter`: videoprt can ask for the monitor child and its EDID before the first open, which is when `HwInitialize` runs.
 
 1. Map the BARs named by the virtio capabilities.
 2. Write status `0` (reset), then `ACKNOWLEDGE` (1), then `DRIVER` (2).
@@ -89,7 +109,7 @@ Errors are `0x1200`–`0x1205` (unspecified, out of memory, invalid scanout, inv
 6. Set `DRIVER_OK` (4).
 7. `GET_DISPLAY_INFO`; if EDID was negotiated, `GET_EDID` for scanout 0.
 8. Build the mode list: the host's preferred size first, then a fixed table of common sizes, all 32bpp.
-9. Allocate the framebuffer once, sized for the largest mode offered (section 7).
+9. Allocate the framebuffer once, sized for the largest mode offered (section 7). In the implementation this happens before step 2, together with the ring and command buffers.
 
 ### 5.2 Mode set (`IOCTL_VIDEO_SET_CURRENT_MODE`)
 
@@ -105,8 +125,11 @@ Then create the new one:
 5. `RESOURCE_ATTACH_BACKING` (id 1, entries describing the framebuffer pages).
 6. `SET_SCANOUT` (rect 0,0,w,h; scanout 0; resource 1). On `virtio-vga` this is the point where the host leaves VGA mode.
 7. `TRANSFER_TO_HOST_2D` and `RESOURCE_FLUSH` for the full rectangle.
+8. If the cursor resource does not exist yet (first mode set after a device start), create it (5.4). If a shape was set before a reset, transfer it again.
 
-These run synchronously: submit, kick, and poll the used ring with short stalls. Mode sets are rare, and `HwStartIO` is serialized by videoprt.
+These run synchronously: submit, kick, and poll the used ring with short stalls. Mode sets are rare, and `HwStartIO` is serialized by videoprt. The poll loop holds the spin lock, so it drains the used ring itself and completes any asynchronous request that shares the queue.
+
+If the device is in reset when a mode set arrives (after text mode or a power transition), the mode set first replays 5.1 steps 2 to 6.
 
 ### 5.3 Frame flush (steady state)
 
@@ -119,7 +142,7 @@ Both go on `controlq` in that order with one kick. They are asynchronous; comple
 
 ### 5.4 Cursor shape (`DrvSetPointerShape`)
 
-One-time setup on `controlq`: `RESOURCE_CREATE_2D` (id 2, format 1, 64×64), then `RESOURCE_ATTACH_BACKING` to a 16 KB buffer.
+Setup on `controlq`, once per device start, done at mode set: `RESOURCE_CREATE_2D` (id 2, format 1, 64×64), then `RESOURCE_ATTACH_BACKING` to a 16 KB contiguous buffer owned by the miniport.
 
 Per shape change:
 
@@ -127,12 +150,15 @@ Per shape change:
 2. `TRANSFER_TO_HOST_2D` (full 64×64, resource 2) on `controlq`.
 3. After that transfer's response arrives, `UPDATE_CURSOR` on `cursorq` with resource 2, the hot spot and the current position.
 
+If a new shape arrives while a transfer is in flight, the buffer is marked dirty and transferred again on completion. The position sent to the device is the image's top-left corner, the hot spot's screen position minus the hot spot.
+
 The two queues are not ordered relative to each other, so step 3 must wait for step 2 to complete. The host takes a snapshot of the pixels at `UPDATE_CURSOR`, so reusing resource 2 for every shape is fine. **Verify** in QEMU's `update_cursor` path.
 
 ### 5.5 Cursor move and hide (`DrvMovePointer`)
 
 - Move: `MOVE_CURSOR` on `cursorq` with resource 2 and the new position. If a move is already in flight, keep only the latest position and send it on completion.
 - Hide (`x == -1`): `UPDATE_CURSOR` with resource_id 0.
+- One command is on `cursorq` at a time. A visibility or shape change waiting behind it becomes one `UPDATE_CURSOR`; a position change alone becomes one `MOVE_CURSOR`.
 
 With `-device usb-tablet` the host pointer is absolute and the host draws the shape at its own position, so move latency is not guest-visible. Send the moves anyway for relative-mouse configurations.
 
@@ -146,14 +172,14 @@ With `-device usb-tablet` the host pointer is absolute and the host draws the sh
 ### 5.7 Reset, text mode and power
 
 - **`HwResetHw` (bugcheck, shutdown) and `IOCTL_VIDEO_RESET_DEVICE` (full-screen text):** write status `0`. A virtio reset should return `virtio-vga` to VGA mode. **Verify.** No allocation, no waiting, no interrupts in `HwResetHw`.
-- **`DrvAssertMode(TRUE)` after a reset:** replay 5.1 steps 2–6, then 5.2, then the cursor setup and last shape.
-- **`HwSetPowerState`:** treat D1–D3 as a reset; on D0 replay the same sequence.
+- **`DrvAssertMode(TRUE)` after a reset:** the display driver only asks for the mode again. The miniport replays 5.1 steps 2–6, then 5.2, then the cursor setup and the last shape, which it still holds in the cursor buffer.
+- **`HwSetPowerState`:** treat every state except on and hibernate as a reset. Nothing is done on D0; the next mode set replays the sequence.
 
 ## 6. Miniport interface
 
 ### 6.1 Callbacks
 
-`HwFindAdapter`, `HwInitialize`, `HwStartIO`, `HwInterrupt`, `HwResetHw`, `HwSetPowerState`, `HwGetPowerState`, `HwGetVideoChildDescriptor` (one monitor child, returning the EDID from `GET_EDID` when available).
+`HwFindAdapter`, `HwInitialize` (does nothing; see 5.1), `HwStartIO`, `HwInterrupt`, `HwResetHw`, `HwSetPowerState`, `HwGetPowerState`, `HwGetVideoChildDescriptor` (one monitor child at index 1, returning the EDID from `GET_EDID` when available).
 
 ### 6.2 Standard IOCTLs
 
@@ -164,29 +190,31 @@ With `-device usb-tablet` the host pointer is absolute and the host draws the sh
 | `IOCTL_VIDEO_QUERY_CURRENT_MODE` | Current `VIDEO_MODE_INFORMATION` |
 | `IOCTL_VIDEO_MAP_VIDEO_MEMORY`, `IOCTL_VIDEO_UNMAP_VIDEO_MEMORY` | Return the framebuffer's kernel address (section 7) |
 | `IOCTL_VIDEO_RESET_DEVICE` | Sequence 5.7 |
-| `IOCTL_VIDEO_SHARE_VIDEO_MEMORY`, `IOCTL_VIDEO_UNSHARE_VIDEO_MEMORY` | User-mode mapping for DirectDraw (stage 5) |
+| `IOCTL_VIDEO_GET_CHILD_STATE` | The monitor child is always active |
+| `IOCTL_VIDEO_SHARE_VIDEO_MEMORY`, `IOCTL_VIDEO_UNSHARE_VIDEO_MEMORY` | User-mode mapping for DirectDraw (not implemented) |
 
 ### 6.3 Private IOCTLs
 
-Defined with `CTL_CODE(FILE_DEVICE_VIDEO, 0x800 + n, METHOD_BUFFERED, FILE_ANY_ACCESS)`.
+Defined with `CTL_CODE(FILE_DEVICE_VIDEO, 0x800 + n, METHOD_BUFFERED, FILE_ANY_ACCESS)` in `inc/viogpu_ioctl.h`, which both drivers include.
 
-| IOCTL | Input | Action |
-|---|---|---|
-| `IOCTL_VIOGPU_FLUSH` | `RECTL` | Sequence 5.3, subject to the policy in section 8 |
-| `IOCTL_VIOGPU_SET_CURSOR` | hot spot, position, visible flag; pixels already in the shared cursor buffer | Sequence 5.4 |
-| `IOCTL_VIOGPU_MOVE_CURSOR` | position, visible flag | Sequence 5.5 |
-| `IOCTL_VIOGPU_GET_CURSOR_BUFFER` | none | Returns the kernel address of the 64×64 buffer |
-| `IOCTL_VIOGPU_GET_PREFERRED_MODE` | none | Returns the size from the last `GET_DISPLAY_INFO` and a change counter |
+| n | IOCTL | Input | Action |
+|---|---|---|---|
+| 0 | `IOCTL_VIOGPU_FLUSH` | `RECTL` | Sequence 5.3, subject to the policy in section 8 |
+| 1 | `IOCTL_VIOGPU_GET_CURSOR_BUFFER` | none | Returns the kernel address of the 64×64 buffer |
+| 2 | `IOCTL_VIOGPU_SET_CURSOR` | position, visible flag, hot spot; pixels already in the shared cursor buffer | Sequence 5.4 |
+| 3 | `IOCTL_VIOGPU_MOVE_CURSOR` | position, visible flag | Sequence 5.5 |
+| | `IOCTL_VIOGPU_GET_PREFERRED_MODE` | none | Not implemented. Returns the size from the last `GET_DISPLAY_INFO` and a change counter |
 
 ## 7. Framebuffer memory
 
-**Proposal:** the miniport allocates the framebuffer once at start, as contiguous nonpaged memory sized for the largest mode (1920×1200×4 is about 9.2 MB). Nonpaged system-space memory is valid in every process and session context, so the display driver can use the kernel virtual address directly, and `ATTACH_BACKING` needs a single entry.
+The miniport allocates the framebuffer once at start, as nonpaged memory sized for the largest mode (1920×1200×4 is about 9.2 MB). Nonpaged system-space memory is valid in every process and session context, so the display driver uses the kernel virtual address directly.
 
-- If a contiguous allocation fails, fall back to nonpaged pool and build the entry list page by page, merging adjacent physical pages. QEMU caps `nr_entries` at 16384. The entry array itself must then be described by physically contiguous descriptors.
+- It first asks for contiguous memory and falls back to nonpaged pool. Either way the entry list is built page by page, merging adjacent physical pages, so a contiguous block yields one entry. QEMU caps `nr_entries` at 16384. The entry array (2,250 entries at worst) lives in the contiguous ring-and-buffer block.
+- **Observed:** in the test guest `VideoPortAllocateContiguousMemory` fails for the 9.2 MB request even at boot, so the pool path is the one that runs. The pool allocation has come back as a single physical run every time so far.
 - Changing mode re-creates the host resource (5.2) but reuses the same memory.
 - DirectDraw needs the framebuffer mapped into the calling process. That requires an MDL and a user-mode mapping, which videoprt does not offer for RAM; the miniport will have to import from `ntoskrnl.exe` directly.
 
-**Verify:** that win32k accepts a surface whose bits live in system space outside session space (the QXL and VirtualBox XPDM drivers are the references to check).
+**Confirmed:** win32k accepts a surface whose bits live in system space outside session space. Both `framebuf.dll` and `viogpud.dll` draw into this framebuffer.
 
 ## 8. Flush policy
 
@@ -212,20 +240,22 @@ Steps 3 and 4 run under one spin lock, using preallocated request and response b
 | Function | Notes |
 |---|---|
 | `DrvEnableDriver`, `DrvDisableDriver` | Returns the function table |
-| `DrvEnablePDEV`, `DrvCompletePDEV`, `DrvDisablePDEV` | Fills `GDIINFO` and `DEVINFO`: `BMF_32BPP`, `GCAPS2_ALPHACURSOR` |
+| `DrvEnablePDEV`, `DrvCompletePDEV`, `DrvDisablePDEV` | Fills `GDIINFO` and `DEVINFO`: `BMF_32BPP`, `GCAPS_OPAQUERECT`, `GCAPS2_ALPHACURSOR` |
 | `DrvGetModes` | From the miniport's mode list |
 | `DrvEnableSurface`, `DrvDisableSurface` | Sets the mode, obtains the framebuffer address, creates and associates the surface (9.2) |
 | `DrvAssertMode` | `FALSE`: reset device. `TRUE`: replay mode and cursor |
-| `DrvResetPDEV` | Carries cursor state across a mode change |
+| `DrvResetPDEV` | Not implemented. Carries cursor state across a mode change |
 | `DrvSetPointerShape`, `DrvMovePointer` | Section 9.4 |
-| `DrvEscape` | Private codes for the resize helper |
-| `DrvGetDirectDrawInfo`, `DrvEnableDirectDraw`, `DrvDisableDirectDraw` | Stage 5 |
+| `DrvEscape` | Not implemented. Private codes for the resize helper |
+| `DrvGetDirectDrawInfo`, `DrvEnableDirectDraw`, `DrvDisableDirectDraw` | Not implemented |
 
 `DrvSetPalette` and `DrvDitherColor` are not needed at 32bpp.
 
 ### 9.2 Surface
 
-Create a device-managed surface with `EngCreateDeviceSurface`, then call `EngModifySurface` with the framebuffer's `pvScan0` and `lDelta` and the hook flags below. GDI can then draw on the surface directly, and each hook can pass the same `SURFOBJ` straight to the matching `Eng*` call. The older alternative, used by some drivers, is a device surface plus a separate locked engine bitmap over the same bits. **Verify** the exact pattern against the WDK 7.1 samples.
+Create a device-managed surface with `EngCreateDeviceSurface`, then call `EngModifySurface` with the framebuffer's `pvScan0` and `lDelta` and the hook flags below. GDI can then draw on the surface directly, and each hook can pass the same `SURFOBJ` straight to the matching `Eng*` call. The older alternative, used by some drivers, is a device surface plus a separate locked engine bitmap over the same bits.
+
+**Confirmed** in the guest, with one trap: after `EngModifySurface` the primary surface's `SURFOBJ` reports `iType` `STYPE_BITMAP`, not `STYPE_DEVICE`. The destination check in 9.3 therefore compares `dhsurf` with the PDEV (engine bitmaps have a null `dhsurf`) and ignores `iType`. `EngModifySurface` is called with `flSurface` 0, since the bits are system memory.
 
 ### 9.3 Drawing hooks
 
@@ -250,7 +280,7 @@ Every hook does the same three things: check that the destination is the primary
 
 Rules for bounds:
 
-- **Destination check:** `DrvCopyBits` and the blits are also called with the screen as the source only. Those calls must not dirty anything.
+- **Destination check:** `DrvCopyBits` and the blits are also called with the screen as the source only. Those calls must not dirty anything. See 9.2 for how the primary is recognised.
 - **Clip bounds:** use `pco->rclBounds` when `pco` is non-null and `iDComplexity` is not `DC_TRIVIAL`; otherwise fall back to the whole screen. This is deliberately loose for the path calls; tighten with `PATHOBJ_vGetBounds` plus pen width later if profiling shows it matters.
 - **Intersect** every rectangle with `pco->rclBounds` when a clip is present.
 - **Normalize:** the stretch calls can pass rectangles with `left > right` or `top > bottom`.
@@ -269,27 +299,29 @@ Rules for bounds:
 
 Clear the unused part of the 64×64 buffer to transparent on every shape change.
 
-`GCAPS_ASYNCMOVE` lets GDI call `DrvMovePointer` without waiting for drawing to finish. It is worth enabling once the move path is known to touch only the cursor queue and its own lock.
+`GCAPS_ASYNCMOVE` lets GDI call `DrvMovePointer` without waiting for drawing to finish. It is worth enabling once the move path is known to touch only the cursor queue and its own lock. It is not enabled yet.
+
+**Observed:** XP's default arrow arrives first as a monochrome shape and then as a 32bpp alpha shape with a drop shadow (hot spot 13,13); both are accepted. The I-beam uses inversion and is declined, so it is a software cursor drawn through the hooks, and the hardware cursor is hidden while it is up. Colour shapes are translated from 1, 4, 8, 16, 24 or 32 bpp.
 
 ## 10. Locking and context
 
 | Path | Context | Rule |
 |---|---|---|
-| `HwStartIO` | Passive, serialized by videoprt | May poll for completion on mode-set commands only |
+| `HwStartIO` | Passive, serialized by videoprt | May poll for completion on bring-up and mode-set commands only |
 | `HwInterrupt` | Device IRQL | Read ISR status, queue DPC, nothing else |
-| DPC | Dispatch | Drain used rings, complete requests, submit `pending` flush and latest cursor move |
-| `HwResetHw` | Any, possibly bugcheck | Single register write |
+| DPC | Dispatch | Drain used rings, complete requests, submit `pending` flush and latest cursor state |
+| `HwResetHw` | Any, possibly bugcheck | Register write and status read-back, no lock |
 
-One spin lock per virtqueue. `controlq` carries at most one flush pair, one cursor transfer and one synchronous command at a time, so a small fixed pool of request buffers is enough.
+One spin lock covers both virtqueues, the request buffers and the flush and cursor state; the cursor transfer on `controlq` drives `cursorq`, so separate locks would have to nest. `controlq` carries at most one flush pair, one cursor transfer and one synchronous command at a time, each with its own fixed descriptors and buffers.
 
 ## 11. Open questions
 
 1. ~~`GCAPS2_SYNCTIMER` period on XP SP3 (section 8).~~ Answered: about 75 ms in the test guest, so the sync timer is not used.
-2. Whether a system-space framebuffer is acceptable to win32k, and the correct surface-creation pattern (sections 7 and 9.2).
-3. Whether a virtio reset reliably returns `virtio-vga` to VGA mode, including for full-screen DOS sessions (section 5.7).
-4. Cursor alpha premultiplication and whether `UPDATE_CURSOR` snapshots the resource (sections 5.4 and 9.4).
-5. BAR layout of `virtio-vga` and whether any videoprt access-range claim conflicts with the VGA resources that `vga.sys` or `vgapnp.sys` already hold.
-6. Which older `kvm-guest-drivers-windows` tag has the modern-transport `VirtIO` library still building with WDK 7.1.
+2. ~~Whether a system-space framebuffer is acceptable to win32k, and the correct surface-creation pattern (sections 7 and 9.2).~~ Answered: yes, with the `iType` caveat in 9.2.
+3. Whether a virtio reset reliably returns `virtio-vga` to VGA mode, including for full-screen DOS sessions (section 5.7). Partly answered: the guest reboots cleanly through the reset on shutdown; full-screen text is untested.
+4. Cursor alpha premultiplication and whether `UPDATE_CURSOR` snapshots the resource (sections 5.4 and 9.4). Still open: the cursor has only been checked through QEMU's trace, not on screen.
+5. ~~BAR layout of `virtio-vga` and whether any videoprt access-range claim conflicts with the VGA resources that `vga.sys` or `vgapnp.sys` already hold.~~ Answered: layout in section 3; claiming the PCI resources with `VgaCompatible` 0 in the INF coexists with the VGA side, and XP falls back to VGA if the miniport fails to start.
+6. ~~Which older `kvm-guest-drivers-windows` tag has the modern-transport `VirtIO` library still building with WDK 7.1.~~ Moot: the transport was written directly (section 3).
 
 ## 12. References
 

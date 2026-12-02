@@ -1,0 +1,327 @@
+/*
+ * Hardware pointer. DESIGN.md section 9.4.
+ *
+ * A shape is converted into the miniport's 64x64 B,G,R,A buffer and announced
+ * with IOCTL_VIOGPU_SET_CURSOR. Shapes that cannot be expressed that way are
+ * declined, and GDI then draws a software cursor through the drawing hooks.
+ */
+
+#include "driver.h"
+
+#define OPAQUE_BLACK    0xFF000000
+#define OPAQUE_WHITE    0xFFFFFFFF
+#define CLEAR_PIXEL     0x00000000
+
+static ULONG *
+pulCursorRow(
+    PPDEV ppdev,
+    LONG y
+    )
+{
+    return (ULONG *)(ppdev->pjCursor + y * VIOGPU_CURSOR_SIZE * 4);
+}
+
+/* Bit x of a 1bpp scan line, most significant bit first. */
+static BOOL
+bMaskBit(
+    const BYTE *pjRow,
+    LONG x
+    )
+{
+    return (pjRow[x >> 3] & (0x80 >> (x & 7))) != 0;
+}
+
+static const BYTE *
+pjScan(
+    SURFOBJ *pso,
+    LONG y
+    )
+{
+    return (const BYTE *)pso->pvScan0 + y * pso->lDelta;
+}
+
+/* Hide the hardware cursor, or move it. */
+static VOID
+vSendMove(
+    PPDEV ppdev,
+    LONG x,
+    LONG y,
+    BOOL bVisible
+    )
+{
+    VIOGPU_CURSOR_POS pos;
+    ULONG cjReturned;
+
+    pos.X = x;
+    pos.Y = y;
+    pos.Visible = bVisible;
+    EngDeviceIoControl(ppdev->hDriver, IOCTL_VIOGPU_MOVE_CURSOR, &pos, sizeof(pos),
+                       NULL, 0, &cjReturned);
+}
+
+/*
+ * Monochrome pointer: psoMask holds the AND rows followed by the XOR rows.
+ *   AND 0, XOR 0: black      AND 0, XOR 1: white
+ *   AND 1, XOR 0: transparent AND 1, XOR 1: invert the screen
+ * Inversion has no B,G,R,A equivalent, so a shape that uses it is declined.
+ */
+static BOOL
+bConvertMono(
+    PPDEV ppdev,
+    SURFOBJ *psoMask
+    )
+{
+    LONG cx = psoMask->sizlBitmap.cx;
+    LONG cy = psoMask->sizlBitmap.cy / 2;
+    LONG x;
+    LONG y;
+
+    if (psoMask->iBitmapFormat != BMF_1BPP || psoMask->pvScan0 == NULL ||
+        cx > VIOGPU_CURSOR_SIZE || cy > VIOGPU_CURSOR_SIZE) {
+        return FALSE;
+    }
+
+    for (y = 0; y < cy; y++) {
+        const BYTE *pjAnd = pjScan(psoMask, y);
+        const BYTE *pjXor = pjScan(psoMask, y + cy);
+
+        for (x = 0; x < cx; x++) {
+            if (bMaskBit(pjAnd, x) && bMaskBit(pjXor, x)) {
+                return FALSE;
+            }
+        }
+    }
+
+    memset(ppdev->pjCursor, 0, VIOGPU_CURSOR_SIZE * VIOGPU_CURSOR_SIZE * 4);
+    for (y = 0; y < cy; y++) {
+        const BYTE *pjAnd = pjScan(psoMask, y);
+        const BYTE *pjXor = pjScan(psoMask, y + cy);
+        ULONG *pulDst = pulCursorRow(ppdev, y);
+
+        for (x = 0; x < cx; x++) {
+            if (bMaskBit(pjAnd, x)) {
+                pulDst[x] = CLEAR_PIXEL;
+            } else {
+                pulDst[x] = bMaskBit(pjXor, x) ? OPAQUE_WHITE : OPAQUE_BLACK;
+            }
+        }
+    }
+    return TRUE;
+}
+
+/* One source pixel in the surface's own format; FALSE for formats not handled. */
+static BOOL
+bReadPixel(
+    SURFOBJ *pso,
+    const BYTE *pjRow,
+    LONG x,
+    ULONG *pulPixel
+    )
+{
+    switch (pso->iBitmapFormat) {
+    case BMF_1BPP:
+        *pulPixel = bMaskBit(pjRow, x) ? 1 : 0;
+        return TRUE;
+    case BMF_4BPP:
+        *pulPixel = (x & 1) ? (pjRow[x >> 1] & 0x0F) : (pjRow[x >> 1] >> 4);
+        return TRUE;
+    case BMF_8BPP:
+        *pulPixel = pjRow[x];
+        return TRUE;
+    case BMF_16BPP:
+        *pulPixel = *(const USHORT UNALIGNED *)(pjRow + x * 2);
+        return TRUE;
+    case BMF_24BPP:
+        *pulPixel = pjRow[x * 3] | (pjRow[x * 3 + 1] << 8) | (pjRow[x * 3 + 2] << 16);
+        return TRUE;
+    case BMF_32BPP:
+        *pulPixel = *(const ULONG UNALIGNED *)(pjRow + x * 4);
+        return TRUE;
+    default:
+        return FALSE;
+    }
+}
+
+/*
+ * Colour pointer. With bAlpha the source is 32bpp with per-pixel alpha and is
+ * copied as it is. Otherwise each pixel is translated to the screen format
+ * and made opaque, or transparent where the AND mask bit is set.
+ */
+static BOOL
+bConvertColor(
+    PPDEV ppdev,
+    SURFOBJ *psoMask,
+    SURFOBJ *psoColor,
+    XLATEOBJ *pxlo,
+    BOOL bAlpha
+    )
+{
+    LONG cx = psoColor->sizlBitmap.cx;
+    LONG cy = psoColor->sizlBitmap.cy;
+    BOOL bTranslate = pxlo != NULL && (pxlo->flXlate & XO_TRIVIAL) == 0;
+    ULONG ulPixel;
+    LONG x;
+    LONG y;
+
+    if (psoColor->pvScan0 == NULL || cx > VIOGPU_CURSOR_SIZE || cy > VIOGPU_CURSOR_SIZE) {
+        return FALSE;
+    }
+    if (bAlpha && psoColor->iBitmapFormat != BMF_32BPP) {
+        return FALSE;
+    }
+    if (!bAlpha) {
+        if (!bReadPixel(psoColor, pjScan(psoColor, 0), 0, &ulPixel)) {
+            return FALSE;
+        }
+        /* The AND mask, when present, sits in the top half of psoMask. */
+        if (psoMask != NULL &&
+            (psoMask->iBitmapFormat != BMF_1BPP || psoMask->pvScan0 == NULL ||
+             psoMask->sizlBitmap.cx < cx || psoMask->sizlBitmap.cy < cy)) {
+            return FALSE;
+        }
+    }
+
+    memset(ppdev->pjCursor, 0, VIOGPU_CURSOR_SIZE * VIOGPU_CURSOR_SIZE * 4);
+    for (y = 0; y < cy; y++) {
+        const BYTE *pjSrc = pjScan(psoColor, y);
+        ULONG *pulDst = pulCursorRow(ppdev, y);
+
+        if (bAlpha) {
+            memcpy(pulDst, pjSrc, cx * 4);
+            continue;
+        }
+
+        for (x = 0; x < cx; x++) {
+            if (psoMask != NULL && bMaskBit(pjScan(psoMask, y), x)) {
+                pulDst[x] = CLEAR_PIXEL;
+                continue;
+            }
+            bReadPixel(psoColor, pjSrc, x, &ulPixel);
+            if (bTranslate) {
+                ulPixel = XLATEOBJ_iXlate(pxlo, ulPixel);
+            }
+            pulDst[x] = ulPixel | OPAQUE_BLACK;
+        }
+    }
+    return TRUE;
+}
+
+#if DBG
+/* Draw the first few accepted shapes in the debug log. */
+static VOID
+vLogShape(
+    PPDEV ppdev,
+    LONG xHot,
+    LONG yHot,
+    FLONG fl
+    )
+{
+    static ULONG cLogged;
+    char sz[VIOGPU_CURSOR_SIZE + 1];
+    LONG x;
+    LONG y;
+
+    if (cLogged >= 2) {
+        return;
+    }
+    cLogged++;
+
+    LOG(("pointer shape %u: hot (%d,%d) fl %x\n", cLogged, xHot, yHot, fl));
+    for (y = 0; y < 32; y++) {
+        const ULONG *pulRow = pulCursorRow(ppdev, y);
+
+        for (x = 0; x < 32; x++) {
+            ULONG ul = pulRow[x];
+            ULONG ulAlpha = ul >> 24;
+            ULONG ulLight = (ul & 0xFF) + ((ul >> 8) & 0xFF) + ((ul >> 16) & 0xFF);
+
+            sz[x] = ulAlpha == 0 ? '.' : ulAlpha < 255 ? '+' : ulLight > 384 ? 'O' : '#';
+        }
+        sz[32] = '\0';
+        LOG(("%s\n", sz));
+    }
+}
+#endif
+
+ULONG
+DrvSetPointerShape(
+    SURFOBJ *pso,
+    SURFOBJ *psoMask,
+    SURFOBJ *psoColor,
+    XLATEOBJ *pxlo,
+    LONG xHot,
+    LONG yHot,
+    LONG x,
+    LONG y,
+    RECTL *prcl,
+    FLONG fl
+    )
+{
+    PPDEV ppdev = (PPDEV)pso->dhpdev;
+    VIOGPU_CURSOR_SHAPE shape;
+    ULONG cjReturned;
+    BOOL bConverted;
+
+    UNREFERENCED_PARAMETER(prcl);
+
+    if (ppdev->pjCursor == NULL) {
+        return SPS_DECLINE;
+    }
+
+    if (psoColor != NULL) {
+        bConverted = bConvertColor(ppdev, psoMask, psoColor, pxlo, (fl & SPS_ALPHA) != 0);
+    } else if (psoMask != NULL) {
+        bConverted = bConvertMono(ppdev, psoMask);
+    } else {
+        /* No shape at all: the pointer is switched off. */
+        vSendMove(ppdev, 0, 0, FALSE);
+        ppdev->bHwCursor = TRUE;
+        return SPS_ACCEPT_NOEXCLUDE;
+    }
+
+    if (!bConverted) {
+        /* GDI takes over with a software cursor; ours must not show as well. */
+        vSendMove(ppdev, 0, 0, FALSE);
+        ppdev->bHwCursor = FALSE;
+        return SPS_DECLINE;
+    }
+
+#if DBG
+    vLogShape(ppdev, xHot, yHot, fl);
+#endif
+
+    shape.Pos.X = x;
+    shape.Pos.Y = y;
+    shape.Pos.Visible = (x != -1);
+    shape.HotX = xHot;
+    shape.HotY = yHot;
+    if (EngDeviceIoControl(ppdev->hDriver, IOCTL_VIOGPU_SET_CURSOR, &shape, sizeof(shape),
+                           NULL, 0, &cjReturned) != 0) {
+        ppdev->bHwCursor = FALSE;
+        return SPS_DECLINE;
+    }
+
+    ppdev->bHwCursor = TRUE;
+    return SPS_ACCEPT_NOEXCLUDE;
+}
+
+VOID
+DrvMovePointer(
+    SURFOBJ *pso,
+    LONG x,
+    LONG y,
+    RECTL *prcl
+    )
+{
+    PPDEV ppdev = (PPDEV)pso->dhpdev;
+
+    UNREFERENCED_PARAMETER(prcl);
+
+    /* While a shape is declined the pointer is GDI's, not ours. */
+    if (!ppdev->bHwCursor) {
+        return;
+    }
+
+    /* x == -1 means hide. */
+    vSendMove(ppdev, x, y, x != -1);
+}

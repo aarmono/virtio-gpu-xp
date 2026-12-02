@@ -31,6 +31,9 @@ typedef struct _PDEV {
     LONG lDelta;                /* bytes per scan line */
     PBYTE pjScreen;             /* framebuffer, mapped by the miniport */
 
+    PBYTE pjCursor;             /* miniport's 64x64 BGRA cursor buffer, or NULL */
+    BOOL bHwCursor;             /* the current pointer shape is on the host */
+
     /* Bounds gathered within one drawing call; guarded by GDI's device lock. */
     BOOL bDirty;
     RECTL rclDirty;

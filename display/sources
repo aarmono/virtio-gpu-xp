@@ -9,4 +9,5 @@ INCLUDES=..\inc;$(DDK_INC_PATH)
 
 SOURCES=enable.c \
         draw.c   \
+        pointer.c \
         debug.c

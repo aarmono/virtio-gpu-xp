@@ -1,8 +1,7 @@
 /*
  * Driver, PDEV, mode and surface management. DESIGN.md sections 9.1 and 9.2.
  *
- * Not here yet: the hardware pointer (GDI draws a software cursor through the
- * drawing hooks), DrvResetPDEV, DrvEscape for the resize helper, DirectDraw.
+ * Not here yet: DrvResetPDEV, DrvEscape for the resize helper, DirectDraw.
  */
 
 #include "driver.h"
@@ -15,6 +14,8 @@ static const DRVFN gadrvfn[] = {
     { INDEX_DrvDisableSurface,      (PFN)DrvDisableSurface      },
     { INDEX_DrvAssertMode,          (PFN)DrvAssertMode          },
     { INDEX_DrvGetModes,            (PFN)DrvGetModes            },
+    { INDEX_DrvSetPointerShape,     (PFN)DrvSetPointerShape     },
+    { INDEX_DrvMovePointer,         (PFN)DrvMovePointer         },
     { INDEX_DrvBitBlt,              (PFN)DrvBitBlt              },
     { INDEX_DrvCopyBits,            (PFN)DrvCopyBits            },
     { INDEX_DrvStretchBlt,          (PFN)DrvStretchBlt          },
@@ -313,6 +314,7 @@ DrvEnablePDEV(
 
     memset(&devinfo, 0, sizeof(devinfo));
     devinfo.flGraphicsCaps = GCAPS_OPAQUERECT;
+    devinfo.flGraphicsCaps2 = GCAPS2_ALPHACURSOR;
     devinfo.lfDefaultFont = glfSystem;
     devinfo.lfAnsiVarFont = glfAnsiVar;
     devinfo.lfAnsiFixFont = glfAnsiFix;
@@ -375,6 +377,13 @@ DrvEnableSurface(
     }
     ppdev->pjScreen = memoryInfo.FrameBufferBase;
 
+    /* Without the cursor buffer every pointer shape is declined. */
+    ppdev->bHwCursor = FALSE;
+    if (EngDeviceIoControl(ppdev->hDriver, IOCTL_VIOGPU_GET_CURSOR_BUFFER, NULL, 0,
+                           &ppdev->pjCursor, sizeof(ppdev->pjCursor), &cjReturned) != 0) {
+        ppdev->pjCursor = NULL;
+    }
+
     /*
      * A device-managed surface whose bits GDI may also touch directly: every
      * drawing call is hooked so the driver sees what changed, and each hook
@@ -414,6 +423,8 @@ DrvDisableSurface(
         ppdev->hsurf = NULL;
     }
     ppdev->bDirty = FALSE;
+    ppdev->pjCursor = NULL;
+    ppdev->bHwCursor = FALSE;
 
     if (ppdev->pjScreen != NULL) {
         videoMemory.RequestedVirtualAddress = ppdev->pjScreen;

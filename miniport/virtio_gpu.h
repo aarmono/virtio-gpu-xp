@@ -241,4 +241,22 @@ typedef struct _VIRTIO_GPU_RESP_EDID {
 } VIRTIO_GPU_RESP_EDID;
 C_ASSERT(sizeof(VIRTIO_GPU_RESP_EDID) == 1056);
 
+typedef struct _VIRTIO_GPU_CURSOR_POS {
+    ULONG ScanoutId;
+    ULONG X;
+    ULONG Y;
+    ULONG Padding;
+} VIRTIO_GPU_CURSOR_POS;
+
+/* UPDATE_CURSOR and MOVE_CURSOR share this body. */
+typedef struct _VIRTIO_GPU_UPDATE_CURSOR {
+    VIRTIO_GPU_CTRL_HDR Hdr;
+    VIRTIO_GPU_CURSOR_POS Pos;
+    ULONG ResourceId;
+    ULONG HotX;
+    ULONG HotY;
+    ULONG Padding;
+} VIRTIO_GPU_UPDATE_CURSOR;
+C_ASSERT(sizeof(VIRTIO_GPU_UPDATE_CURSOR) == 56);
+
 #endif /* VIRTIO_GPU_H */
