@@ -385,7 +385,8 @@ DrvEscape(
                 *(ULONG *)pvIn == VIOGPU_ESCAPE_SET_SOURCE ||
 #endif
                 *(ULONG *)pvIn == VIOGPU_ESCAPE_FLUSH_CONTROL ||
-                *(ULONG *)pvIn == VIOGPU_ESCAPE_SIMD_CONTROL);
+                *(ULONG *)pvIn == VIOGPU_ESCAPE_SIMD_CONTROL ||
+                *(ULONG *)pvIn == VIOGPU_ESCAPE_GET_VIDEO_MEMORY);
 
 #if DBG
     /* Testing only: point the host at another region of video memory (12.4). */
@@ -428,6 +429,18 @@ DrvEscape(
         memcpy(&control, pvIn, sizeof(control));
         vSimdControl(ppdev, &control, &state);
         memcpy(pvOut, &state, sizeof(state));
+        return 1;
+    }
+
+    case VIOGPU_ESCAPE_GET_VIDEO_MEMORY: {
+        VIOGPU_VIDEO_MEMORY layout;
+
+        if (cjOut < sizeof(layout) || pvOut == NULL ||
+            EngDeviceIoControl(ppdev->hDriver, IOCTL_VIOGPU_GET_VIDEO_MEMORY, NULL, 0,
+                               &layout, sizeof(layout), &cjReturned) != 0) {
+            return 0;
+        }
+        memcpy(pvOut, &layout, sizeof(layout));
         return 1;
     }
 
@@ -483,13 +496,27 @@ DrvEnableSurface(
             ppdev->ulVramBytes = layout.TotalBytes;
             ppdev->ulHeapOffset = layout.HeapOffset;
             ppdev->ulHeapBytes = layout.HeapBytes;
+            ppdev->ulCompositeOffset = layout.CompositeOffset;
+            ppdev->ulCompositeBytes = layout.CompositeBytes;
         } else {
             ppdev->ulVramBytes = memoryInfo.FrameBufferLength;
             ppdev->ulHeapOffset = 0;
             ppdev->ulHeapBytes = 0;
+            ppdev->ulCompositeOffset = 0;
+            ppdev->ulCompositeBytes = 0;
         }
-        LOG(("video memory %u bytes, heap %u bytes at %x\n", ppdev->ulVramBytes,
-             ppdev->ulHeapBytes, ppdev->ulHeapOffset));
+
+        /* The overlay needs a heap for its surface and a composite region the screen fits in. */
+        ppdev->bOverlayCaps =
+            ppdev->ulHeapBytes != 0 && (ppdev->ulCompositeOffset & 3) == 0 &&
+            ppdev->ulCompositeOffset >= ppdev->ulHeapOffset + ppdev->ulHeapBytes &&
+            ppdev->ulCompositeBytes >= (ULONG)ppdev->lDelta * (ULONG)ppdev->cyScreen &&
+            ppdev->ulCompositeOffset <= ppdev->ulVramBytes &&
+            ppdev->ulCompositeBytes <= ppdev->ulVramBytes - ppdev->ulCompositeOffset;
+        ppdev->bOverlay = FALSE;
+        LOG(("video memory %u bytes, heap %u bytes at %x, composite %u bytes at %x, overlay %s\n",
+             ppdev->ulVramBytes, ppdev->ulHeapBytes, ppdev->ulHeapOffset, ppdev->ulCompositeBytes,
+             ppdev->ulCompositeOffset, ppdev->bOverlayCaps ? "available" : "not available"));
     }
 
     /* Without the cursor buffer every pointer shape is declined. */
@@ -540,6 +567,7 @@ DrvDisableSurface(
     ppdev->bDirty = FALSE;
     ppdev->pjCursor = NULL;
     ppdev->bHwCursor = FALSE;
+    ppdev->bOverlay = FALSE;            /* the composite region goes with the mapping */
 
     if (ppdev->pjScreen != NULL) {
         videoMemory.RequestedVirtualAddress = ppdev->pjScreen;
@@ -574,5 +602,8 @@ DrvAssertMode(
     /* The miniport cleared the framebuffer; GDI repaints the desktop next. */
     vDirtyAll(ppdev);
     vFlush(ppdev);
+
+    /* The mode set pointed the host back at the primary; a shown overlay needs the composite. */
+    vOverlayAssertMode(ppdev);
     return TRUE;
 }

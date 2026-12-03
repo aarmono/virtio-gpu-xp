@@ -9,6 +9,9 @@
  * and merges requests that arrive meanwhile, so the host round trip sets the
  * rate and nothing waits on a timer. (GDI's sync timer measured about 75 ms
  * in the XP SP3 test guest, too coarse to carry leftover rectangles.)
+ *
+ * Every flush passes through vFlush, which is where an overlay is composited
+ * (DESIGN.md 12.6).
  */
 
 #include "driver.h"
@@ -51,6 +54,11 @@ vFlush(
     rect.Right = ppdev->rclDirty.right;
     rect.Bottom = ppdev->rclDirty.bottom;
     ppdev->bDirty = FALSE;
+
+    /* With an overlay shown the host reads the composite region: bring it up to date first. */
+    if (ppdev->bOverlay) {
+        vOverlayComposite(ppdev, &ppdev->rclDirty);
+    }
 
     ulStatus = EngDeviceIoControl(ppdev->hDriver, IOCTL_VIOGPU_FLUSH, &rect, sizeof(rect),
                                   NULL, 0, &cjReturned);

@@ -1,6 +1,6 @@
 # virtio-gpu XPDM driver for Windows XP: design
 
-2026-12-02 · Status: sections 1 to 11 implemented, with the gaps section 1.1 lists; section 12 implemented through step 3 of 12.9, the rest a plan
+2026-12-02 · Status: sections 1 to 11 implemented, with the gaps section 1.1 lists; section 12 implemented through step 5 of 12.9, the rest a plan
 
 ## 1. Summary
 
@@ -8,7 +8,7 @@ A two-part XPDM driver (video miniport plus GDI display driver) that drives QEMU
 
 **In scope:** one scanout, 32bpp, arbitrary resolutions, hardware cursor, host-driven resize, DirectDraw with an off-screen heap and guest-side blits (sections 9.5 and 12).
 
-**Planned:** the rest of DirectDraw acceleration for video and animation: FourCC surfaces, overlay, flipping (section 12).
+**Planned:** the rest of DirectDraw acceleration for video and animation: page flipping, overlay flipping chains and the timing calls (section 12).
 
 **Out of scope:** 3D (virgl), 8/16bpp modes, multi-monitor, XP x64, blob resources.
 
@@ -30,6 +30,7 @@ Tested in an XP SP3 guest under QEMU 11.1 (TCG), driven headless by keystrokes a
 | Off-screen heap, `DdBlt`, transfer source (12.3 to 12.5) | Working in `ddtest`, which checks the copy and colour-key results pixel by pixel. Not yet tried with real applications, a mode change, or a layered window over a blit |
 | YUY2, UYVY and YV12 surfaces, converting blit (12.5) | Working in `ddtest yuv`, which checks 1:1, shrunk and stretched conversions pixel by pixel. Not yet tried with a real video player. YV12 to YV12 blits are refused by DirectDraw itself |
 | SSE2 key and conversion routines (12.12) | Working in `ddtest simd`, which checks them against the scalar routines pixel by pixel. Off by default under QEMU's TCG, where they make the YUV conversion slower; on elsewhere, but not yet measured on a hardware-virtualized guest |
+| Overlay (12.6) | Working in `ddtest overlay`, which checks the composite region pixel by pixel after each change for YUY2, UYVY and YV12, and a host screenshot showed the video through the key. Not yet tried with a real video player, a mode change or a full-screen text switch while shown. No overlay flipping chains yet |
 | `DrvResetPDEV` | Not needed; see section 9.1 |
 
 ## 2. Components
@@ -221,7 +222,7 @@ Defined with `CTL_CODE(FILE_DEVICE_VIDEO, 0x800 + n, METHOD_BUFFERED, FILE_ANY_A
 | 4 | `IOCTL_VIOGPU_GET_PREFERRED_MODE` | none | Sequence 5.6 step 3; returns the preferred size and a change counter |
 | 5 | `IOCTL_VIOGPU_FLUSH_CONTROL` | hold-off in ms (or keep), a note for the debug log | Sets the flush hold-off and returns the flush counters (section 8). Also reachable from user mode as `VIOGPU_ESCAPE_FLUSH_CONTROL` |
 | 6 | `IOCTL_VIOGPU_SET_SOURCE` | byte offset into video memory | Sets the transfer source and queues a full-screen flush (12.4). Refused unless the offset is a multiple of 4 and a whole screen fits after it. Reachable from user mode as `VIOGPU_ESCAPE_SET_SOURCE` in checked builds of the display driver only, for `ddtest source` |
-| 7 | `IOCTL_VIOGPU_GET_VIDEO_MEMORY` | none | Returns the video-memory layout (12.3): total size, primary region, heap and composite offsets and sizes; heap and composite are 0 if only the primary region could be allocated |
+| 7 | `IOCTL_VIOGPU_GET_VIDEO_MEMORY` | none | Returns the video-memory layout (12.3): total size, primary region, heap and composite offsets and sizes; heap and composite are 0 if only the primary region could be allocated. Reachable from user mode as `VIOGPU_ESCAPE_GET_VIDEO_MEMORY`, which `ddtest overlay` uses to find the composite region in its mapping |
 
 ## 7. Framebuffer memory
 
@@ -340,19 +341,22 @@ Clear the unused part of the 64×64 buffer to transparent on every shape change.
 
 ### 9.5 DirectDraw
 
-The driver reports one linear off-screen heap, three FourCC formats for off-screen surfaces in it (YUY2, UYVY, YV12) and the blits it does itself; it has no overlay or flipping yet, so DirectDraw emulates everything else. Without a heap (the miniport's fallback in section 7) it reports no capabilities at all, as before section 12 began. Callbacks:
+The driver reports one linear off-screen heap, three FourCC formats for surfaces in it (YUY2, UYVY, YV12), the blits it does itself, and one overlay (12.6); it has no flipping yet, so DirectDraw emulates everything else. Without a heap (the miniport's fallback in section 7) it reports no capabilities at all, as before section 12 began. Callbacks:
 
 | Callback | Purpose |
 |---|---|
 | `DdMapMemory` | Maps all of video memory into the application's process with `IOCTL_VIDEO_SHARE_VIDEO_MEMORY`, and unmaps it. The primary is at offset 0 of the mapping (`vmiData.fpPrimary` 0, `pvPrimary` the kernel address); a heap surface's `fpVidMem` is its offset from the same start |
-| `DdLock` | For a write lock on the primary, merges the locked rectangle (or the whole screen) into a per-PDEV lock rectangle. Otherwise returns not-handled so DirectDraw computes the pointer, except for a partial lock of a YUV surface: a FourCC format has no bit count for DirectDraw to step across the rectangle's left edge with, so the driver adds 2 bytes a pixel (packed) or 1 (YV12's Y plane) itself. Off-screen locks record nothing |
-| `DdUnlock` | Sends the lock rectangle to the miniport as in section 8. Returns not-handled |
-| `DdCanCreateSurface` | Allows video memory for the primary's format, and for plain off-screen YUY2, UYVY and YV12 surfaces (YV12 with an even height); refuses it for anything else, so `DdBlt` only ever sees formats it reads. The heap also excludes overlay, texture, Z-buffer, 3D-device and execute-buffer surfaces |
+| `DdLock` | For a write lock on the primary, merges the locked rectangle (or the whole screen) into a per-PDEV lock rectangle; a write lock on the shown overlay's surface sets a flag. Otherwise returns not-handled so DirectDraw computes the pointer, except for a partial lock of a YUV surface: a FourCC format has no bit count for DirectDraw to step across the rectangle's left edge with, so the driver adds 2 bytes a pixel (packed) or 1 (YV12's Y plane) itself. Other off-screen locks record nothing |
+| `DdUnlock` | Sends the lock rectangle to the miniport as in section 8; for the shown overlay's surface, flushes the overlay's rectangle, which composites the new frame (12.6). Returns not-handled |
+| `DdCanCreateSurface` | Allows video memory for the primary's format, for plain off-screen YUY2, UYVY and YV12 surfaces (YV12 with an even height), and for single overlay surfaces in those formats; refuses it for anything else, including overlays in RGB and overlay flipping chains, so `DdBlt` and the overlay only ever see formats they read. The heap also excludes texture, Z-buffer, 3D-device and execute-buffer surfaces, and overlay surfaces when the overlay is unavailable |
 | `DdCreateSurface` | For the YUV formats only, sets the pitch and the size in bytes (`DDHAL_PLEASEALLOC_BLOCKSIZE`) and leaves the heap to place the block, since DirectDraw cannot size a FourCC surface. Packed: pitch is the width rounded up to a pixel pair, times 2. YV12: pitch is the width rounded up to 8; the V plane and then the U plane follow the Y plane, each half the height at half the pitch, which is where applications look for them. Everything else is left to DirectDraw |
-| `DdBlt` | Colour fill; `SRCCOPY` 1:1 (overlap-safe within one surface) or stretched with nearest-neighbour sampling; source colour key, 1:1 or stretched. YUV to the primary's format, 1:1 or stretched (12.5). 1:1 copies between two surfaces of one YUV format, starting on a pixel pair (and an even row for YV12; DirectDraw has not been seen to pass a YV12 to YV12 blit on, 12.11). Keys, fills and stretches involving YUV are refused. Checks every rectangle and surface against video memory before touching it. A blit to the primary ends with one flush |
+| `DdBlt` | Colour fill; `SRCCOPY` 1:1 (overlap-safe within one surface) or stretched with nearest-neighbour sampling; source colour key, 1:1 or stretched. YUV to the primary's format, 1:1 or stretched (12.5). 1:1 copies between two surfaces of one YUV format, starting on a pixel pair (and an even row for YV12; DirectDraw has not been seen to pass a YV12 to YV12 blit on, 12.11). Keys, fills and stretches involving YUV are refused. Checks every rectangle and surface against video memory before touching it. A blit to the primary ends with one flush, and so does a blit into the shown overlay's surface, of the overlay's rectangle |
 | `DdGetBltStatus` | Always done: blits finish before `DdBlt` returns |
+| `DdUpdateOverlay` | Shows, changes or hides the one overlay (12.6). Refuses a second overlay (`DDERR_OUTOFCAPS`), RGB sources, source keys, alpha and mirroring |
+| `DdSetOverlayPosition` | Moves the shown overlay; flushes where it was and where it is |
+| `DdDestroySurface` | Hides the overlay if its surface is being destroyed while shown, then returns not-handled so DirectDraw frees the memory |
 
-Capabilities reported with the heap: `DDCAPS_BLT`, `BLTCOLORFILL`, `BLTSTRETCH`, `COLORKEY`, `BLTFOURCC`; `DDCAPS2_WIDESURFACES`; `DDCKEYCAPS_SRCBLT`; stretch and shrink in both directions; the `SRCCOPY` ROP only; FourCC codes YUY2, UYVY, YV12. Blits involving system memory are left to DirectDraw.
+Capabilities reported with the heap: `DDCAPS_BLT`, `BLTCOLORFILL`, `BLTSTRETCH`, `COLORKEY`, `BLTFOURCC`; `DDCAPS2_WIDESURFACES`; `DDCKEYCAPS_SRCBLT`; stretch and shrink in both directions; the `SRCCOPY` ROP only; FourCC codes YUY2, UYVY, YV12. When the composite region holds the current mode (12.3), also `DDCAPS_OVERLAY`, `OVERLAYFOURCC`, `OVERLAYSTRETCH`; `DDCKEYCAPS_DESTOVERLAY` and `DESTOVERLAYONEACTIVE`; overlay stretch and shrink in both directions, with stretch factors from 0.001 to 32; one visible overlay; and `DDSCAPS_OVERLAY`. Blits involving system memory are left to DirectDraw.
 
 Where the system has enabled SSE2, the 1:1 colour-key blit and the 1:1 YUV conversion (alone or as the first half of a stretch) run SSE2 routines for blits of 256 pixels or more, inside `EngSaveFloatingPointState` and `EngRestoreFloatingPointState` (12.12). Their output is identical to the scalar routines'. Under QEMU's TCG, recognised from `CPUID` leaf `0x40000000`, they start off, because there they are slower. A display-driver escape, `VIOGPU_ESCAPE_SIMD_CONTROL`, switches them off or on and sets the threshold for measurements, and reports whether the driver saw TCG.
 
@@ -386,7 +390,7 @@ One spin lock covers both virtqueues, the request buffers and the flush and curs
 
 ## 12. DirectDraw acceleration (planned)
 
-Steps 1 to 4 of 12.9 are implemented: the measurement tool (12.11), video memory, the heap, the transfer source, `DdBlt`, YUY2, UYVY and YV12 surfaces with the converting blit, and SSE2 versions of the key and conversion routines (12.12), off under QEMU's TCG. The rest is the plan for going beyond the stub in 9.5, aimed at video playback and animation as well as office use.
+Steps 1 to 5 of 12.9 are implemented: the measurement tool (12.11), video memory, the heap, the transfer source, `DdBlt`, YUY2, UYVY and YV12 surfaces with the converting blit, SSE2 versions of the key and conversion routines (12.12), off under QEMU's TCG, and the overlay (12.6). The rest is the plan for going beyond the stub in 9.5, aimed at video playback and animation as well as office use.
 
 ### 12.1 Constraint
 
@@ -448,6 +452,17 @@ One overlay, destination colour key only.
 
 The GDI framebuffer is never written, so nothing has to be restored when the overlay moves or hides. The cost while an overlay is shown is one extra guest copy of each dirty rectangle, plus the conversion once per frame.
 
+**Implemented** (step 5 of 12.9) as follows:
+
+- **Where.** In the display driver, not the miniport. Every flush passes through `vFlush`, under GDI's device lock, which every DirectDraw callback holds too; when an overlay is shown it rebuilds the flush's rectangle in the composite region before sending it. The miniport is unchanged: it already had the transfer source (12.4) and reports the composite region's offset (6.3).
+- **Compositing a rectangle.** The parts outside the overlay's destination rectangle are copied from the primary (up to four bands). Inside it the video is converted and scaled over the whole visible part, and the keyed 1:1 copy from `DdBlt` then puts back every primary pixel that is not the key (the X byte is ignored, as for source keys). Both steps are the existing routines, with their SSE2 versions under the same rules (12.12). Converting a piece of the rectangle samples exactly as the whole would: the conversion takes a clip rectangle and starts its 16.16 steps that far in, so a dirty rectangle over the video and a new frame give the same pixels.
+- **Frames.** A write lock on the overlay's surface, or a blit into it, ends with a flush of the overlay's rectangle. DirectDraw's second lock and unlock (9.5) finds nothing recorded.
+- **Show, change, hide.** Showing composites the whole screen and then sets the transfer source to the composite region, which queues a full-screen flush. Changing the rectangles or moving the overlay flushes the old and the new rectangle. Hiding sets the source back to 0. Only the source and destination rectangles and the key are kept; the destination may reach off the screen (to ±32,768) and is clipped when composited. The key comes from `DDOVER_KEYDESTOVERRIDE` or from the primary's destination overlay key (`DDOVER_KEYDEST`); without either, video covers the whole rectangle. Only the low value of a key range is used.
+- **Lifetime.** `DdDestroySurface` hides an overlay whose surface goes away while shown. `DrvDisableDirectDraw` and `DrvDisableSurface` forget it. After `DrvAssertMode(TRUE)` the mode set has pointed the host at the primary; the repaint that follows rebuilds the composite region, and the driver points the host back at it.
+- **Not done.** Overlay flipping chains (`DDSCAPS_FLIP` with `DDSCAPS_OVERLAY`) are refused at creation and come with `DdFlip` in step 6. Source-keyed, alpha-blended and mirrored overlays are refused; none of their capabilities are reported. Overlays in RGB are refused at creation.
+
+**Confirmed** with `ddtest overlay` on QEMU 11.1 TCG at 1920×1080, checked and free builds. For each of YUY2, UYVY and YV12 it paints a stage on the primary through a lock (mostly the key colour, with 24-pixel blocks of other colours and a one-pixel diagonal), shows a 720×480 overlay surface on it and, after every step, compares the composite region with what it should hold over the whole stage plus a 16-pixel margin (836,224 pixels), reading it through its own mapping of video memory at the offset `VIOGPU_ESCAPE_GET_VIDEO_MEMORY` reports. The steps: shown 1:1 from (1,1); stretched to 1080×720; shrunk to 500×333; moved with `SetOverlayPosition`; a new frame through a lock; GDI filling a block over the video and then painting it with the key again; no key; the key set on the primary (`DDOVER_KEYDEST`). Every check found 0 wrong pixels in both builds. The last format's surface is released while still shown, and the next overlay could be shown, so nothing was left behind; the free build has no log, so whether DirectDraw hid it first or `DdDestroySurface` did was not seen. A host screenshot taken while the stretched overlay was up showed the video where the stage was the key colour, the blocks and diagonal over it, and the key colour around it; after the hide the desktop was back. Heap surfaces were created and freed throughout without running out, so returning not-handled from `DdDestroySurface` leaves freeing to DirectDraw as intended.
+
 ### 12.7 Flip and timing
 
 - **Flip.** `DdFlip` sets the transfer source to the new front buffer's offset, which queues a full-screen flush. Nothing is copied in the guest and `SET_SCANOUT` is not involved. `DdFlipToGDISurface` and the end of exclusive mode set it back to 0.
@@ -472,8 +487,8 @@ Not confirmed: what happens if a transfer runs past the end of the backing (the 
 2. ~~Video memory block, heap, transfer source, lock tracking for off-screen surfaces, plain `DdBlt`.~~ Done; results in 12.11.
 3. ~~FourCC surfaces and the converting blit.~~ Done: YUY2, UYVY and YV12, with the conversion reworked twice for speed and the display driver's free build moved to `/Oxt`; results in 12.11.
 4. ~~SIMD (MMX or SSE2) versions of the routines that gain from them, starting by confirming why the keyed blit lost to DirectDraw's emulation in step 2 (12.12). Before the overlay, so that its compositing loop is written against the fast key and conversion routines.~~ Done: SSE2 key and 1:1 conversion, checked exact; under TCG they lose on the conversion, so they start off there (12.12).
-5. Overlay.
-6. Flip and the timing calls.
+5. ~~Overlay.~~ Done: one YUV overlay with or without a destination key, composited in the display driver's flush path (12.6); results in 12.11. Overlay flipping chains moved to step 6.
+6. Flip and the timing calls, including flipping chains of overlay surfaces.
 
 ### 12.10 To verify
 
@@ -556,6 +571,17 @@ Rest of `frames` on the last build, two passes (`frames` and `frames app`): copy
 
 **After step 4** (SSE2 key and conversion, on from 256 pixels, measured before they were made to start off under TCG; 12.12), free build, one boot, hold-off 1 ms. `frames`: copy 548, stretch 315, key 767, fill 938, video 50.5 fps; copy and key checks 0 wrong. `yuv` to 1080×720, YUY2 / UYVY / YV12: 55.1 / 54.7 / 52.8 fps, against 62.1 / 58.1 / 53.7 with the scalar conversion; every check 0 wrong and the YV12 copy refused as before. Video fell from 57.1 (scalar, an earlier boot). Key is up from 582 to 686, but across boots; the same-boot comparison in 12.12 is the one to go by.
 
+**After step 5** (the overlay, 12.6), free build, one boot, hold-off 1 ms, SSE2 off (TCG). `ddtest overlay` copies 200 YUY2 frames (720×480) into a shown overlay surface, stretched to 1080×720 with a key, and then the same frames into an off-screen YUY2 surface, each followed by a blit to the same rectangle:
+
+| Path | ms | fps | Submits |
+|---|---|---|---|
+| Overlay: lock, copy, unlock | 4,922 | 40.6 | 209 |
+| Off-screen surface and `DdBlt` | 3,437 | 58.1 | 207 |
+
+- **The overlay costs more per frame under TCG**, by about 30%. Both convert the same pixels; the overlay then compares all 777,600 pixels of its rectangle with the key and copies the primary's back where they differ. Converting only where the primary holds the key, in one pass, would remove the second pass and skip converting covered pixels; not done. The overlay's value is that players of the period use it, not speed.
+- **`ddtest yuv`** in the same boot, after the conversion gained its clip rectangle: every check 0 wrong, 60.9 / 46.0 / 61.5 fps for YUY2 / UYVY / YV12 to 1080×720, against 62.1 / 58.1 / 53.7 on an earlier boot. The change adds work per call, not per pixel; UYVY's drop is larger than the usual spread between boots and was not looked into.
+- In the checked build the same overlay and blit loops ran at 21.0 and 25.5 fps.
+
 ### 12.12 SIMD routines (step 4 of 12.9)
 
 Everything `DdBlt` does runs on the guest CPU (12.1), and before this step it was plain C, one pixel at a time. Step 2 found one case where that loses: the 1:1 keyed blit ran at 486 fps, against 640 to 673 for DirectDraw's own emulation in user mode (12.11). Compiler settings closed most of that gap: built with `/Oxt` and without frame pointers, the same C loop ran at 582 to 686 fps over three boots (12.11), level with the emulation.
@@ -573,7 +599,7 @@ So a SIMD `vCopyKey` cannot beat the emulation on that workload by much: it stil
 | `vConvertYuv`, stretched | Converts the source span 1:1 into a buffer, samples it, and copies repeated rows (12.5) | The 1:1 span conversion becomes the SIMD loop above; the sampling stays scalar | Yes, when the destination is at least as wide as the source. Shrinking stays scalar |
 | `vStretch` with or without key | Nearest-neighbour gather | None: sampling is a gather, and SSE2 has no gather instruction | Not planned |
 | `vFill`, `vCopy` | Plain stores; `memcpy` from `libcntpr` | 16-byte stores | Not done: low value, and the TCG results below argue against more of it |
-| Overlay composite (12.6) | Not written yet | The same compare and blend as `vCopyKey`, with converted video in place of the source | With the overlay, using the routines above if they stay |
+| Overlay composite (12.6) | Converts the video into the composite region, then puts the primary's non-key pixels back with the keyed copy | The SSE2 conversion and `vCopyKeySse2`, unchanged | Yes, through the routines above |
 
 **Rules for the SIMD code:**
 

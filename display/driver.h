@@ -19,6 +19,15 @@
 #define ALLOC_TAG   'dgoV'
 #define DLL_NAME    L"viogpud"
 
+/* A video-memory surface as DdBlt and the overlay read it (ddraw.c). */
+typedef struct _DDSURF {
+    ULONG ulFormat;                     /* FMT_* in ddraw.c */
+    PBYTE pjBits;                       /* kernel address; the Y plane for YV12 */
+    LONG lPitch;                        /* of the Y plane for YV12 */
+    ULONG cx;
+    ULONG cy;
+} DDSURF;
+
 typedef struct _PDEV {
     HANDLE hDriver;             /* miniport handle for EngDeviceIoControl */
     HDEV hdevEng;
@@ -35,6 +44,23 @@ typedef struct _PDEV {
     ULONG ulVramBytes;
     ULONG ulHeapOffset;
     ULONG ulHeapBytes;
+    ULONG ulCompositeOffset;
+    ULONG ulCompositeBytes;
+
+    /*
+     * The overlay (DESIGN.md 12.6). While bOverlay is set the host reads the
+     * composite region, and every flush first rebuilds its rectangle there
+     * from the primary and the overlay surface. Guarded by the device lock.
+     */
+    BOOL bOverlayCaps;          /* heap and a composite region that holds this mode */
+    BOOL bOverlay;              /* an overlay is shown */
+    PVOID pvOverlay;            /* its DD_SURFACE_GLOBAL, only compared, never read */
+    DDSURF Overlay;
+    RECTL rclOverlaySrc;
+    RECTL rclOverlayDst;        /* in screen coordinates, may reach off the screen */
+    BOOL bOverlayKey;           /* video only where the primary has ulOverlayKey */
+    ULONG ulOverlayKey;
+    BOOL bOverlayLocked;        /* locked for writing since the last unlock */
 
     PBYTE pjCursor;             /* miniport's 64x64 BGRA cursor buffer, or NULL */
     BOOL bHwCursor;             /* the current pointer shape is on the host */
@@ -67,6 +93,8 @@ VOID vInitSimd(VOID);
 VOID vEnableSimd(PPDEV ppdev);
 VOID vDisableSimd(PPDEV ppdev);
 VOID vSimdControl(PPDEV ppdev, const VIOGPU_SIMD_CONTROL *pControl, VIOGPU_SIMD_STATE *pState);
+VOID vOverlayComposite(PPDEV ppdev, const RECTL *prcl);
+VOID vOverlayAssertMode(PPDEV ppdev);
 
 /* draw.c */
 #define FLUSH_HOOKS (HOOK_BITBLT | HOOK_COPYBITS | HOOK_STRETCHBLT | HOOK_STRETCHBLTROP | \

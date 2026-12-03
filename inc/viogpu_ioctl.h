@@ -125,6 +125,15 @@ typedef struct _VIOGPU_VIDEO_MEMORY {
 } VIOGPU_VIDEO_MEMORY;
 
 /*
+ * The same layout for user mode: ExtEscape with no input and a
+ * VIOGPU_VIDEO_MEMORY output buffer; returns a positive value on success.
+ * The offsets also hold in a DirectDraw application's mapping of video
+ * memory, which starts at the primary surface, so ddtest can read the
+ * overlay's composite region (DESIGN.md 12.6).
+ */
+#define VIOGPU_ESCAPE_GET_VIDEO_MEMORY      0x00011005
+
+/*
  * SIMD blit routines (DESIGN.md 12.12), handled by the display driver alone:
  * read the state and optionally switch the SSE2 routines off or on, or
  * change the smallest blit they are used for, so that measurements can

@@ -36,6 +36,10 @@
  * positions and widths, then times each against the scalar routine in the
  * same boot, switching between them with an escape.
  *
+ * "ddtest overlay" shows YUY2, UYVY and YV12 overlays with a destination
+ * colour key and checks, pixel by pixel, the composite region the host reads
+ * while one is shown (DESIGN.md 12.6), then times frames through an overlay.
+ *
  * "ddtest source" shows a screen-sized video-memory surface by moving the
  * miniport's transfer source to it, then moves it back (DESIGN.md 12.4).
  */
@@ -856,6 +860,8 @@ YuvNote(
     va_end(args);
 }
 
+static int g_yuvPhase;              /* shifts the luma pattern, for a second frame */
+
 /* A test pattern over the whole 0..255 range, so that the conversion has to clamp. */
 static BYTE
 YuvLuma(
@@ -863,7 +869,7 @@ YuvLuma(
     int y
     )
 {
-    return (BYTE)(x * 7 + y * 3);
+    return (BYTE)(x * 7 + y * 3 + g_yuvPhase);
 }
 
 static BYTE
@@ -1500,6 +1506,414 @@ Simd(
     return 0;
 }
 
+/* ---- "ddtest overlay": the overlay (DESIGN.md 12.6) ----------------------- */
+
+#define OVERLAY_LEFT    800         /* to the right of the console window */
+#define OVERLAY_TOP     60
+#define OVERLAY_MARGIN  16          /* checked around the largest rectangle, for stray video */
+#define OVERLAY_FRAMES  200
+
+typedef struct _OVERLAY_TEST {
+    LPDIRECTDRAWSURFACE7 primary;
+    LPDIRECTDRAWSURFACE7 surface;
+    DWORD fourCC;
+    ULONG compositeOffset;
+    RECT stage;                     /* the area painted and checked */
+    RECT src;                       /* the overlay as last set */
+    RECT dest;
+    BOOL key;
+} OVERLAY_TEST;
+
+static BOOL
+GetVideoMemory(
+    VIOGPU_VIDEO_MEMORY *layout
+    )
+{
+    HDC dc = GetDC(NULL);
+    int result = ExtEscape(dc, VIOGPU_ESCAPE_GET_VIDEO_MEMORY, 0, NULL, sizeof(*layout), (LPSTR)layout);
+
+    ReleaseDC(NULL, dc);
+    return result > 0;
+}
+
+static LPDIRECTDRAWSURFACE7
+CreateOverlay(
+    LPDIRECTDRAW7 dd,
+    DWORD width,
+    DWORD height,
+    DWORD fourCC,
+    HRESULT *hr
+    )
+{
+    LPDIRECTDRAWSURFACE7 surface = NULL;
+    DDSURFACEDESC2 desc;
+
+    ZeroMemory(&desc, sizeof(desc));
+    desc.dwSize = sizeof(desc);
+    desc.dwFlags = DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT | DDSD_PIXELFORMAT;
+    desc.dwWidth = width;
+    desc.dwHeight = height;
+    desc.ddsCaps.dwCaps = DDSCAPS_OVERLAY | DDSCAPS_VIDEOMEMORY;
+    desc.ddpfPixelFormat.dwSize = sizeof(DDPIXELFORMAT);
+    desc.ddpfPixelFormat.dwFlags = DDPF_FOURCC;
+    desc.ddpfPixelFormat.dwFourCC = fourCC;
+    *hr = IDirectDraw7_CreateSurface(dd, &desc, &surface, NULL);
+    return SUCCEEDED(*hr) ? surface : NULL;
+}
+
+/*
+ * Paint the stage on the primary through a lock, as a video renderer paints
+ * its window: mostly the key colour, with 24-pixel blocks of other colours
+ * and a one-pixel white diagonal, which the video must not cover.
+ */
+static BOOL
+PaintStage(
+    const OVERLAY_TEST *t
+    )
+{
+    DDSURFACEDESC2 desc;
+    LONG x;
+    LONG y;
+
+    ZeroMemory(&desc, sizeof(desc));
+    desc.dwSize = sizeof(desc);
+    if (FAILED(IDirectDrawSurface7_Lock(t->primary, (RECT *)&t->stage, &desc,
+                                        DDLOCK_WAIT | DDLOCK_WRITEONLY | DDLOCK_SURFACEMEMORYPTR, NULL))) {
+        return FALSE;
+    }
+    for (y = t->stage.top; y < t->stage.bottom; y++) {
+        DWORD *row = (DWORD *)((BYTE *)desc.lpSurface + (y - t->stage.top) * desc.lPitch);
+
+        for (x = t->stage.left; x < t->stage.right; x++) {
+            DWORD color = COLOR_KEY;
+
+            if ((x / 24 + y / 24) % 3 == 0) {
+                color = 0x00203000 | (DWORD)((x * 5 + y * 3) & 0xFF);
+            } else if ((x - y) % 97 == 0) {
+                color = 0x00FFFFFF;
+            }
+            row[x - t->stage.left] = color;
+        }
+    }
+    IDirectDrawSurface7_Unlock(t->primary, (RECT *)&t->stage);
+    return TRUE;
+}
+
+/*
+ * Compare the composite region with what it should hold over the whole
+ * stage: the primary's pixel, except inside the overlay's rectangle where
+ * the primary has the key (or anywhere inside it without a key), which must
+ * be the video sampled the way the driver samples. The composite region is
+ * reached through the application's mapping of video memory, which starts
+ * at the primary. Returns the number of wrong pixels, or -1.
+ */
+static int
+CheckOverlay(
+    const OVERLAY_TEST *t
+    )
+{
+    DWORD stepX = ((DWORD)(t->src.right - t->src.left) << 16) / (DWORD)(t->dest.right - t->dest.left);
+    DWORD stepY = ((DWORD)(t->src.bottom - t->src.top) << 16) / (DWORD)(t->dest.bottom - t->dest.top);
+    DDSURFACEDESC2 desc;
+    const BYTE *primaryBits;
+    const BYTE *compositeBits;
+    int wrong = 0;
+    LONG x;
+    LONG y;
+
+    ZeroMemory(&desc, sizeof(desc));
+    desc.dwSize = sizeof(desc);
+    if (FAILED(IDirectDrawSurface7_Lock(t->primary, NULL, &desc,
+                                        DDLOCK_WAIT | DDLOCK_READONLY | DDLOCK_SURFACEMEMORYPTR, NULL))) {
+        return -1;
+    }
+    primaryBits = (const BYTE *)desc.lpSurface;
+    compositeBits = primaryBits + t->compositeOffset;
+
+    for (y = t->stage.top; y < t->stage.bottom; y++) {
+        const DWORD *primaryRow = (const DWORD *)(primaryBits + y * desc.lPitch);
+        const DWORD *compositeRow = (const DWORD *)(compositeBits + y * desc.lPitch);
+
+        for (x = t->stage.left; x < t->stage.right; x++) {
+            DWORD expected = primaryRow[x] & 0x00FFFFFF;
+
+            if (x >= t->dest.left && x < t->dest.right && y >= t->dest.top && y < t->dest.bottom &&
+                (!t->key || expected == COLOR_KEY)) {
+                DWORD fx = ((DWORD)t->src.left << 16) + stepX / 2 + (DWORD)(x - t->dest.left) * stepX;
+                DWORD fy = ((DWORD)t->src.top << 16) + stepY / 2 + (DWORD)(y - t->dest.top) * stepY;
+
+                expected = YuvExpected(t->fourCC, fx >> 16, fy >> 16);
+            }
+            if ((compositeRow[x] & 0x00FFFFFF) != expected) {
+                wrong++;
+            }
+        }
+    }
+    IDirectDrawSurface7_Unlock(t->primary, NULL);
+    return wrong;
+}
+
+static void
+OverlayNoteCheck(
+    const OVERLAY_TEST *t,
+    const char *name
+    )
+{
+    YuvNote("  %-30s %d of %ld pixels wrong\n", name, CheckOverlay(t),
+            (t->stage.right - t->stage.left) * (t->stage.bottom - t->stage.top));
+}
+
+/* UpdateOverlay with the colour key as an override, or without a key, then check. */
+static void
+OverlayShow(
+    OVERLAY_TEST *t,
+    const char *name,
+    const RECT *src,
+    const RECT *dest,
+    BOOL key
+    )
+{
+    DDOVERLAYFX fx;
+    HRESULT hr;
+
+    ZeroMemory(&fx, sizeof(fx));
+    fx.dwSize = sizeof(fx);
+    fx.dckDestColorkey.dwColorSpaceLowValue = COLOR_KEY;
+    fx.dckDestColorkey.dwColorSpaceHighValue = COLOR_KEY;
+    hr = IDirectDrawSurface7_UpdateOverlay(t->surface, (RECT *)src, t->primary, (RECT *)dest,
+                                           DDOVER_SHOW | (key ? DDOVER_KEYDESTOVERRIDE : 0),
+                                           key ? &fx : NULL);
+    if (FAILED(hr)) {
+        YuvNote("  %-30s UpdateOverlay failed: 0x%08lx\n", name, hr);
+        return;
+    }
+    t->src = *src;
+    t->dest = *dest;
+    t->key = key;
+    OverlayNoteCheck(t, name);
+}
+
+/* GDI fills a block of the stage, as a window drawn over the video would. */
+static void
+OverlayGdiFill(
+    const RECT *block,
+    COLORREF color
+    )
+{
+    HDC dc = GetDC(NULL);
+    HBRUSH brush = CreateSolidBrush(color);
+
+    FillRect(dc, block, brush);
+    GdiFlush();
+    DeleteObject(brush);
+    ReleaseDC(NULL, dc);
+}
+
+/*
+ * For YUY2, UYVY and YV12: show an overlay surface over a stage painted
+ * mostly in the key colour, and after each change check the composite
+ * region the host is reading (DESIGN.md 12.6) pixel by pixel: 1:1 from an
+ * odd corner, stretched, shrunk, moved, a new frame, GDI drawing over it and
+ * painting the key back, no key, and the key set on the primary. Then show a
+ * YUY2 overlay stretched for a host screenshot, and time frames through it
+ * against frames blitted from an off-screen surface to the same rectangle.
+ */
+static int
+Overlay(
+    LPDIRECTDRAW7 dd,
+    LPDIRECTDRAWSURFACE7 primary
+    )
+{
+    static const DWORD formats[] = { FOURCC_YUY2, FOURCC_UYVY, FOURCC_YV12 };
+    VIOGPU_VIDEO_MEMORY layout;
+    VIOGPU_FLUSH_STATS before;
+    VIOGPU_FLUSH_STATS after;
+    DDSURFACEDESC2 screen;
+    OVERLAY_TEST t;
+    RECT whole = { 0, 0, YUV_WIDTH, YUV_HEIGHT };
+    RECT oddSrc = { 1, 1, 321, 241 };
+    RECT one;
+    RECT stretch;
+    RECT shrink;
+    RECT moved;
+    RECT block;
+    LPDIRECTDRAWSURFACE7 offscreen;
+    DDCOLORKEY key;
+    BYTE *frames;
+    BYTE *bits;
+    LONG pitch;
+    DWORD ms;
+    HRESULT hr;
+    int f;
+    int i;
+
+    InitClamp();
+    g_yuvReport[0] = '\0';
+    ZeroMemory(&t, sizeof(t));
+    t.primary = primary;
+
+    ZeroMemory(&screen, sizeof(screen));
+    screen.dwSize = sizeof(screen);
+    IDirectDrawSurface7_GetSurfaceDesc(primary, &screen);
+    if (screen.dwWidth < OVERLAY_LEFT + 1080 + OVERLAY_MARGIN ||
+        screen.dwHeight < OVERLAY_TOP + 720 + OVERLAY_MARGIN + 40) {
+        Report("overlay: the screen is %lux%lu; use 1920x1080\n", screen.dwWidth, screen.dwHeight);
+        return 1;
+    }
+    if (!GetVideoMemory(&layout) || layout.CompositeBytes == 0) {
+        Report("overlay: the driver reports no composite region\n");
+        return 1;
+    }
+    t.compositeOffset = layout.CompositeOffset;
+
+    SetRect(&one, OVERLAY_LEFT, OVERLAY_TOP, OVERLAY_LEFT + 320, OVERLAY_TOP + 240);
+    SetRect(&stretch, OVERLAY_LEFT, OVERLAY_TOP, OVERLAY_LEFT + 1080, OVERLAY_TOP + 720);
+    SetRect(&shrink, OVERLAY_LEFT, OVERLAY_TOP, OVERLAY_LEFT + 500, OVERLAY_TOP + 333);
+    moved = shrink;
+    OffsetRect(&moved, 150, 100);
+    SetRect(&block, moved.left + 50, moved.top + 50, moved.left + 150, moved.top + 130);
+    SetRect(&t.stage, OVERLAY_LEFT - OVERLAY_MARGIN, OVERLAY_TOP - OVERLAY_MARGIN,
+            stretch.right + OVERLAY_MARGIN, stretch.bottom + OVERLAY_MARGIN);
+    YuvNote("overlay: composite region at 0x%lx, %lu bytes\n", layout.CompositeOffset,
+            layout.CompositeBytes);
+
+    for (f = 0; f < 3; f++) {
+        t.fourCC = formats[f];
+        t.surface = CreateOverlay(dd, YUV_WIDTH, YUV_HEIGHT, t.fourCC, &hr);
+        if (t.surface == NULL) {
+            YuvNote("%.4s: no overlay surface: 0x%08lx\n", (const char *)&t.fourCC, hr);
+            continue;
+        }
+        YuvNote("%.4s: %dx%d overlay surface in %s\n", (const char *)&t.fourCC, YUV_WIDTH, YUV_HEIGHT,
+                SurfacePlace(t.surface));
+        g_yuvPhase = 0;
+        if (!FillYuv(t.surface, t.fourCC) || !PaintStage(&t)) {
+            YuvNote("  cannot lock the surface or the primary\n");
+            IDirectDrawSurface7_Release(t.surface);
+            continue;
+        }
+
+        OverlayShow(&t, "1:1 from (1,1), keyed", &oddSrc, &one, TRUE);
+        OverlayShow(&t, "stretched to 1080x720", &whole, &stretch, TRUE);
+        OverlayShow(&t, "shrunk to 500x333", &whole, &shrink, TRUE);
+
+        hr = IDirectDrawSurface7_SetOverlayPosition(t.surface, moved.left, moved.top);
+        if (FAILED(hr)) {
+            YuvNote("  SetOverlayPosition failed: 0x%08lx\n", hr);
+        } else {
+            t.dest = moved;
+            OverlayNoteCheck(&t, "moved by (150,100)");
+        }
+
+        /* A new frame arrives through a lock and unlock of the overlay surface. */
+        g_yuvPhase = 40;
+        FillYuv(t.surface, t.fourCC);
+        OverlayNoteCheck(&t, "new frame");
+
+        OverlayGdiFill(&block, RGB(0x40, 0x80, 0xC0));
+        OverlayNoteCheck(&t, "GDI fills a block over it");
+        OverlayGdiFill(&block, RGB(0xFF, 0x00, 0xFF));
+        OverlayNoteCheck(&t, "GDI paints the key back");
+
+        OverlayShow(&t, "no key", &whole, &moved, FALSE);
+
+        /* The key as the primary's destination overlay key, not an override. */
+        key.dwColorSpaceLowValue = COLOR_KEY;
+        key.dwColorSpaceHighValue = COLOR_KEY;
+        hr = IDirectDrawSurface7_SetColorKey(primary, DDCKEY_DESTOVERLAY, &key);
+        if (SUCCEEDED(hr)) {
+            hr = IDirectDrawSurface7_UpdateOverlay(t.surface, &whole, primary, &moved,
+                                                   DDOVER_SHOW | DDOVER_KEYDEST, NULL);
+        }
+        if (FAILED(hr)) {
+            YuvNote("  key on the primary: failed: 0x%08lx\n", hr);
+        } else {
+            t.key = TRUE;
+            OverlayNoteCheck(&t, "key on the primary");
+        }
+
+        /*
+         * The last one is released while shown, as a crashing player would
+         * leave it; the next show only works if the driver let go of it.
+         */
+        if (f < 2) {
+            hr = IDirectDrawSurface7_UpdateOverlay(t.surface, NULL, primary, NULL, DDOVER_HIDE, NULL);
+            YuvNote("  hide: 0x%08lx\n", hr);
+        } else {
+            YuvNote("  released while shown\n");
+        }
+        IDirectDrawSurface7_Release(t.surface);
+    }
+
+    /* Show one for the host to see, then time frames through it. */
+    frames = MakeVideoFrames();
+    t.fourCC = FOURCC_YUY2;
+    t.surface = CreateOverlay(dd, VIDEO_WIDTH, VIDEO_HEIGHT, FOURCC_YUY2, &hr);
+    if (t.surface == NULL || frames == NULL || !PaintStage(&t)) {
+        YuvNote("timing: cannot set up: 0x%08lx\n", hr);
+    } else {
+        g_yuvPhase = 0;
+        FillYuv(t.surface, FOURCC_YUY2);
+        OverlayShow(&t, "for the screenshot", &whole, &stretch, TRUE);
+        Report("%s", g_yuvReport);
+        g_yuvReport[0] = '\0';
+        Report("overlay: YUY2 shown stretched to 1080x720 at (%d,%d); take a screenshot\n",
+               OVERLAY_LEFT, OVERLAY_TOP);
+        Sleep(PATHS_PAUSE_MS);
+
+        Sleep(200);
+        FlushControl(VIOGPU_HOLDOFF_KEEP, 3000, &before);
+        ms = GetTickCount();
+        for (i = 0; i < OVERLAY_FRAMES; i++) {
+            bits = LockAll(t.surface, &pitch);
+            if (bits == NULL) {
+                break;
+            }
+            CopyYuy2(frames + (i % VIDEO_SOURCE_FRAMES) * VIDEO_WIDTH * VIDEO_HEIGHT * 2, bits, pitch);
+            IDirectDrawSurface7_Unlock(t.surface, NULL);
+        }
+        ms = GetTickCount() - ms;
+        FlushControl(VIOGPU_HOLDOFF_KEEP, ms, &after);
+        YuvNote("timing: %d frames through the overlay to 1080x720 in %lu ms (%lu.%lu fps), "
+                "%lu submits\n", i, ms, ms ? i * 1000 / ms : 0, ms ? (i * 10000 / ms) % 10 : 0,
+                after.Submits - before.Submits);
+        IDirectDrawSurface7_UpdateOverlay(t.surface, NULL, primary, NULL, DDOVER_HIDE, NULL);
+
+        offscreen = CreateOffscreen(dd, VIDEO_WIDTH, VIDEO_HEIGHT, FOURCC_YUY2, DDSCAPS_VIDEOMEMORY);
+        if (offscreen != NULL) {
+            Sleep(200);
+            FlushControl(VIOGPU_HOLDOFF_KEEP, 3001, &before);
+            ms = GetTickCount();
+            for (i = 0; i < OVERLAY_FRAMES; i++) {
+                bits = LockAll(offscreen, &pitch);
+                if (bits == NULL) {
+                    break;
+                }
+                CopyYuy2(frames + (i % VIDEO_SOURCE_FRAMES) * VIDEO_WIDTH * VIDEO_HEIGHT * 2, bits, pitch);
+                IDirectDrawSurface7_Unlock(offscreen, NULL);
+                if (FAILED(IDirectDrawSurface7_Blt(primary, &stretch, offscreen, &whole, DDBLT_WAIT, NULL))) {
+                    break;
+                }
+            }
+            ms = GetTickCount() - ms;
+            FlushControl(VIOGPU_HOLDOFF_KEEP, ms, &after);
+            YuvNote("timing: %d frames blitted from a YUY2 surface to 1080x720 in %lu ms (%lu.%lu fps), "
+                    "%lu submits\n", i, ms, ms ? i * 1000 / ms : 0, ms ? (i * 10000 / ms) % 10 : 0,
+                    after.Submits - before.Submits);
+            IDirectDrawSurface7_Release(offscreen);
+        }
+    }
+    if (t.surface != NULL) {
+        IDirectDrawSurface7_Release(t.surface);
+    }
+    free(frames);
+
+    RedrawWindow(NULL, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+    Report("%s", g_yuvReport);
+    Report("overlay: done\n");
+    return 0;
+}
+
 /* ---- "ddtest source": the transfer-source offset (DESIGN.md 12.10 item 4) --- */
 
 static BOOL
@@ -1642,6 +2056,7 @@ main(
     BOOL sourceMode = argc > 1 && lstrcmpiA(argv[1], "source") == 0;
     BOOL yuvMode = argc > 1 && lstrcmpiA(argv[1], "yuv") == 0;
     BOOL simdMode = argc > 1 && lstrcmpiA(argv[1], "simd") == 0;
+    BOOL overlayMode = argc > 1 && lstrcmpiA(argv[1], "overlay") == 0;
     BOOL burst = argc > 1 && lstrcmpiA(argv[1], "burst") == 0;
     BOOL paths = argc > 1 && lstrcmpiA(argv[1], "paths") == 0;
     DWORD started;
@@ -1680,11 +2095,12 @@ main(
         return 1;
     }
 
-    if (bench || framesMode || sourceMode || yuvMode || simdMode) {
+    if (bench || framesMode || sourceMode || yuvMode || simdMode || overlayMode) {
         int result = bench ? Bench(primary, argc > 2 ? (ULONG)atoi(argv[2]) : 1)
                    : framesMode ? Frames(dd, primary, argc > 2 && lstrcmpiA(argv[2], "app") == 0)
                    : yuvMode ? Yuv(dd, primary)
                    : simdMode ? Simd(dd, primary)
+                   : overlayMode ? Overlay(dd, primary)
                    : Source(dd, primary);
 
         Sleep(60000);       /* keep the console up for a screenshot */

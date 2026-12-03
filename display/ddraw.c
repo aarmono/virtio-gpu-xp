@@ -21,6 +21,10 @@
  * for saving the FPU state around them (12.12), except under QEMU's TCG,
  * where they lose and start off. They give the same pixels
  * as the scalar routines, which stay as the fallback and the reference.
+ *
+ * A YUV surface can also be shown as an overlay with a destination colour
+ * key (12.9 step 5). The host is pointed at a composite region that every
+ * flush rebuilds from the primary and the converted video (12.6).
  */
 
 #include "driver.h"
@@ -40,6 +44,8 @@
 #define VIOGPU_DDERR_UNSUPPORTED        0x80004001
 #define VIOGPU_DDERR_INVALIDPIXELFORMAT 0x88760091
 #define VIOGPU_DDERR_INVALIDRECT        0x88760096
+#define VIOGPU_DDERR_NOOVERLAYHW        0x88760104
+#define VIOGPU_DDERR_OUTOFCAPS          0x88760168
 
 #define VIOGPU_RGB_MASK 0x00FFFFFF      /* the X byte of X8R8G8B8 is not compared */
 
@@ -225,21 +231,22 @@ vSimdEnd(
 
 #define FMT_IS_YUV(f) ((f) >= FMT_YUY2)
 
-/* A video-memory surface, checked to lie wholly inside video memory. */
-typedef struct _DDSURF {
-    ULONG ulFormat;
-    PBYTE pjBits;                       /* kernel address; the Y plane for YV12 */
-    LONG lPitch;                        /* of the Y plane for YV12 */
-    ULONG cx;
-    ULONG cy;
-} DDSURF;
-
 static BOOL
 bIsPrimary(
     PDD_SURFACE_LOCAL lpSurface
     )
 {
     return lpSurface != NULL && (lpSurface->ddsCaps.dwCaps & DDSCAPS_PRIMARYSURFACE) != 0;
+}
+
+/* The surface the shown overlay comes from. */
+static BOOL
+bIsOverlay(
+    PPDEV ppdev,
+    PDD_SURFACE_LOCAL lpSurface
+    )
+{
+    return ppdev->bOverlay && lpSurface != NULL && (PVOID)lpSurface->lpGbl == ppdev->pvOverlay;
 }
 
 static ULONG
@@ -385,6 +392,11 @@ DdLock(
         }
     }
 
+    /* A new frame may be going into the shown overlay; it is redrawn at unlock (12.6). */
+    if (bIsOverlay(ppdev, lpLock->lpDDSurface) && (lpLock->dwFlags & DDLOCK_READONLY) == 0) {
+        ppdev->bOverlayLocked = TRUE;
+    }
+
     /*
      * DirectDraw works out the surface pointer from the mapping itself, but
      * a FourCC format has no bit count to step across a locked rectangle's
@@ -420,38 +432,54 @@ DdUnlock(
         ppdev->bDdLocked = FALSE;
         vFlushRect(ppdev, &ppdev->rclDdLock);
     }
+
+    /* The flush composites the overlay's rectangle again, with the new frame. */
+    if (bIsOverlay(ppdev, lpUnlock->lpDDSurface) && ppdev->bOverlayLocked) {
+        ppdev->bOverlayLocked = FALSE;
+        vFlushRect(ppdev, &ppdev->rclOverlayDst);
+    }
     return DDHAL_DRIVER_NOTHANDLED;
 }
 
 /*
- * Video memory holds only what DdBlt handles: surfaces in the primary's
- * format, and off-screen YUY2, UYVY and YV12 surfaces (YV12 with an even
- * height). Anything else is refused here and lands in system memory.
+ * Video memory holds only what DdBlt and the overlay handle: surfaces in the
+ * primary's format, and YUY2, UYVY and YV12 surfaces (YV12 with an even
+ * height), off-screen or, when the overlay is available, as a single overlay
+ * surface. Overlays in other formats and overlay flipping chains are
+ * refused; anything else refused here lands in system memory.
  */
 static DWORD APIENTRY
 DdCanCreateSurface(
     PDD_CANCREATESURFACEDATA lpCanCreateSurface
     )
 {
+    PPDEV ppdev = (PPDEV)lpCanCreateSurface->lpDD->dhpdev;
     PDD_SURFACEDESC lpDesc = lpCanCreateSurface->lpDDSurfaceDesc;
     DWORD caps = lpDesc->ddsCaps.dwCaps;
+    BOOL bOverlay = (caps & DDSCAPS_OVERLAY) != 0;
     ULONG ulFormat = FMT_OTHER;
     LONG lPitch;
     ULONG cjSize;
 
     lpCanCreateSurface->ddRVal = VIOGPU_DD_OK;
-    if (!lpCanCreateSurface->bIsDifferentPixelFormat || (caps & DDSCAPS_SYSTEMMEMORY) != 0) {
+    if ((caps & DDSCAPS_SYSTEMMEMORY) != 0 ||
+        (!lpCanCreateSurface->bIsDifferentPixelFormat && !bOverlay)) {
         return DDHAL_DRIVER_HANDLED;
     }
 
     if ((lpDesc->dwFlags & DDSD_PIXELFORMAT) != 0) {
         ulFormat = ulPixelFormat(&lpDesc->ddpfPixelFormat);
     }
-    if (!FMT_IS_YUV(ulFormat) || (caps & DDSCAPS_OFFSCREENPLAIN) == 0 ||
-        (caps & (DDSCAPS_PRIMARYSURFACE | DDSCAPS_OVERLAY | DDSCAPS_TEXTURE | DDSCAPS_ZBUFFER |
+    if (!FMT_IS_YUV(ulFormat) ||
+        (bOverlay ? !ppdev->bOverlayCaps : (caps & DDSCAPS_OFFSCREENPLAIN) == 0) ||
+        (caps & (DDSCAPS_PRIMARYSURFACE | DDSCAPS_TEXTURE | DDSCAPS_ZBUFFER |
                  DDSCAPS_3DDEVICE | DDSCAPS_FLIP | DDSCAPS_COMPLEX)) != 0 ||
         (lpDesc->dwFlags & (DDSD_WIDTH | DDSD_HEIGHT)) != (DDSD_WIDTH | DDSD_HEIGHT) ||
         !bYuvLayout(ulFormat, lpDesc->dwWidth, lpDesc->dwHeight, &lPitch, &cjSize)) {
+        if (bOverlay) {
+            LOG(("dd overlay surface refused: caps %x, format %u, %lux%lu\n", caps, ulFormat,
+                 lpDesc->dwWidth, lpDesc->dwHeight));
+        }
         lpCanCreateSurface->ddRVal = VIOGPU_DDERR_INVALIDPIXELFORMAT;
     }
     return DDHAL_DRIVER_HANDLED;
@@ -959,6 +987,10 @@ vYuvRow1Sse2(
  *
  * With bSimd (the FPU state saved by the caller) the 1:1 conversions, into
  * the destination or the span buffer, use SSE2.
+ *
+ * Only the part of prclDst inside prclClip is written, sampled exactly as
+ * that part of the whole blit would be; the overlay redraws pieces of its
+ * rectangle this way (12.6). prclClip must lie within prclDst.
  */
 static VOID
 vConvertYuv(
@@ -967,31 +999,42 @@ vConvertYuv(
     const RECTL *prclDst,
     const DDSURF *pSrc,
     const RECTL *prclSrc,
+    const RECTL *prclClip,
     BOOL bSimd
     )
 {
-    LONG cxDst = prclDst->right - prclDst->left;
-    LONG cyDst = prclDst->bottom - prclDst->top;
-    /* 16.16 fixed point; bGetSurface limits surfaces to 65535 pixels a side, so nothing overflows. */
-    ULONG ulStepX = ((ULONG)(prclSrc->right - prclSrc->left) << 16) / (ULONG)cxDst;
-    ULONG ulStepY = ((ULONG)(prclSrc->bottom - prclSrc->top) << 16) / (ULONG)cyDst;
-    ULONG ulX = ((ULONG)prclSrc->left << 16) + ulStepX / 2;
-    ULONG ulY = ((ULONG)prclSrc->top << 16) + ulStepY / 2;
+    LONG cxFull = prclDst->right - prclDst->left;
+    LONG cxSrc = prclSrc->right - prclSrc->left;
+    /*
+     * 16.16 fixed point. bGetSurface limits surfaces to 65535 pixels a side,
+     * so nothing overflows: a clipped start is at most the source's width in.
+     */
+    ULONG ulStepX = ((ULONG)cxSrc << 16) / (ULONG)cxFull;
+    ULONG ulStepY = ((ULONG)(prclSrc->bottom - prclSrc->top) << 16) /
+                    (ULONG)(prclDst->bottom - prclDst->top);
+    ULONG ulX = ((ULONG)prclSrc->left << 16) + ulStepX / 2 +
+                (ULONG)(prclClip->left - prclDst->left) * ulStepX;
+    ULONG ulY = ((ULONG)prclSrc->top << 16) + ulStepY / 2 +
+                (ULONG)(prclClip->top - prclDst->top) * ulStepY;
+    LONG cxDst = prclClip->right - prclClip->left;
+    LONG cyDst = prclClip->bottom - prclClip->top;
+    /* The source columns the clipped rows use, which is all of them without a clip. */
+    ULONG ulSpanX = ulX >> 16;
+    LONG cxSpan = (LONG)(((ulX + (ULONG)(cxDst - 1) * ulStepX) >> 16) - ulSpanX) + 1;
     LONG lPitch = pSrc->lPitch;
     const BYTE *pjY = pSrc->pjBits;
     const BYTE *pjU;
     const BYTE *pjV;
     LONG lChroma;
     ULONG ulChromaShift;
-    LONG cxSrc = prclSrc->right - prclSrc->left;
     PULONG pulSpan = NULL;
     PBYTE pjPrevRow = NULL;
     ULONG ulPrevSrcY = 0;
     LONG y;
 
     /* Without the buffer (allocation failed), every pixel is converted where it lands. */
-    if (cxDst > cxSrc) {
-        pulSpan = (PULONG)EngAllocMem(0, cxSrc * sizeof(ULONG), ALLOC_TAG);
+    if (cxFull > cxSrc) {
+        pulSpan = (PULONG)EngAllocMem(0, cxSpan * sizeof(ULONG), ALLOC_TAG);
     }
 
     switch (pSrc->ulFormat) {
@@ -1016,7 +1059,7 @@ vConvertYuv(
         break;
     }
 
-    pjDst += prclDst->top * lDst + prclDst->left * 4;
+    pjDst += prclClip->top * lDst + prclClip->left * 4;
     for (y = 0; y < cyDst; y++, pjDst += lDst, ulY += ulStepY) {
         ULONG ulSrcY = ulY >> 16;
         LONG lOffY = ulSrcY * lPitch;
@@ -1026,29 +1069,29 @@ vConvertYuv(
             continue;
         }
 
-        if (pulSpan != NULL || cxDst == cxSrc) {
-            /* 1:1 into the span buffer, or straight into the destination. */
+        if (pulSpan != NULL || cxFull == cxSrc) {
+            /* 1:1 into the span buffer, or straight into the destination (then cxSpan is cxDst). */
             PULONG pulOut = pulSpan != NULL ? pulSpan : (PULONG)pjDst;
 
             if (bSimd) {
                 switch (pSrc->ulFormat) {
                 case FMT_YUY2:
-                    vYuvRow1Sse2(pulOut, cxSrc, pjY + lOffY, pjU + lOffC, pjV + lOffC, prclSrc->left,
+                    vYuvRow1Sse2(pulOut, cxSpan, pjY + lOffY, pjU + lOffC, pjV + lOffC, ulSpanX,
                                  FMT_YUY2);
                     break;
                 case FMT_UYVY:
-                    vYuvRow1Sse2(pulOut, cxSrc, pjY + lOffY, pjU + lOffC, pjV + lOffC, prclSrc->left,
+                    vYuvRow1Sse2(pulOut, cxSpan, pjY + lOffY, pjU + lOffC, pjV + lOffC, ulSpanX,
                                  FMT_UYVY);
                     break;
                 default:
-                    vYuvRow1Sse2(pulOut, cxSrc, pjY + lOffY, pjU + lOffC, pjV + lOffC, prclSrc->left,
+                    vYuvRow1Sse2(pulOut, cxSpan, pjY + lOffY, pjU + lOffC, pjV + lOffC, ulSpanX,
                                  FMT_YV12);
                     break;
                 }
             } else if (ulChromaShift == 0) {
-                vYuvRow1(pulOut, cxSrc, pjY + lOffY, pjU + lOffC, pjV + lOffC, prclSrc->left, 2, 4);
+                vYuvRow1(pulOut, cxSpan, pjY + lOffY, pjU + lOffC, pjV + lOffC, ulSpanX, 2, 4);
             } else {
-                vYuvRow1(pulOut, cxSrc, pjY + lOffY, pjU + lOffC, pjV + lOffC, prclSrc->left, 1, 1);
+                vYuvRow1(pulOut, cxSpan, pjY + lOffY, pjU + lOffC, pjV + lOffC, ulSpanX, 1, 1);
             }
         } else if (ulChromaShift == 0) {
             vYuvRow((PULONG)pjDst, cxDst, pjY + lOffY, pjU + lOffC, pjV + lOffC, ulX, ulStepX, 2, 4);
@@ -1057,9 +1100,9 @@ vConvertYuv(
         }
 
         if (pulSpan != NULL) {
-            /* Sample the converted span; its first entry is the rectangle's left column. */
+            /* Sample the converted span; its first entry is source column ulSpanX. */
             PULONG pulDst = (PULONG)pjDst;
-            ULONG ulXSpan = ulStepX / 2;
+            ULONG ulXSpan = ulX - (ulSpanX << 16);
             LONG x;
 
             for (x = 0; x < cxDst; x++, ulXSpan += ulStepX) {
@@ -1319,7 +1362,7 @@ DdBlt(
                          bSimdBegin(ppdev, (ULONG)cxSrc * (ULONG)cyRows);
 
             vInitYuvTables();
-            vConvertYuv(dst.pjBits, dst.lPitch, &rclDst, &src, &rclSrc, bSimd);
+            vConvertYuv(dst.pjBits, dst.lPitch, &rclDst, &src, &rclSrc, &rclDst, bSimd);
             if (bSimd) {
                 vSimdEnd(ppdev);
             }
@@ -1331,6 +1374,8 @@ DdBlt(
 
     if (bIsPrimary(lpDst)) {
         vFlushRect(ppdev, &rclDst);
+    } else if (bIsOverlay(ppdev, lpDst)) {
+        vFlushRect(ppdev, &ppdev->rclOverlayDst);
     }
     lpBlt->ddRVal = VIOGPU_DD_OK;
     return DDHAL_DRIVER_HANDLED;
@@ -1350,6 +1395,295 @@ DdGetBltStatus(
 {
     lpGetBltStatus->ddRVal = VIOGPU_DD_OK;
     return DDHAL_DRIVER_HANDLED;
+}
+
+/* ---- Overlay (DESIGN.md 12.6) -------------------------------------------- */
+
+/*
+ * One overlay, from a YUY2, UYVY or YV12 surface, with or without a
+ * destination colour key. The host cannot overlay anything, so while it is
+ * shown the miniport's transfer source points at the composite region, a
+ * screen-sized copy of the primary with the converted, scaled video where
+ * the primary holds the key. vFlush keeps it up to date: every rectangle it
+ * sends is first rebuilt there by vOverlayComposite. The primary itself is
+ * never written, so nothing needs restoring when the overlay moves or hides.
+ */
+
+static BOOL
+bSetSource(
+    PPDEV ppdev,
+    ULONG ulOffset
+    )
+{
+    ULONG cjReturned;
+
+    return EngDeviceIoControl(ppdev->hDriver, IOCTL_VIOGPU_SET_SOURCE, &ulOffset, sizeof(ulOffset),
+                              NULL, 0, &cjReturned) == 0;
+}
+
+/* Copy a rectangle of the primary into the composite region, if it is not empty. */
+static VOID
+vCompositeCopy(
+    PPDEV ppdev,
+    PBYTE pjComposite,
+    LONG left,
+    LONG top,
+    LONG right,
+    LONG bottom
+    )
+{
+    RECTL rcl;
+
+    if (left >= right || top >= bottom) {
+        return;
+    }
+    rcl.left = left;
+    rcl.top = top;
+    rcl.right = right;
+    rcl.bottom = bottom;
+    vCopy(pjComposite, ppdev->lDelta, &rcl, ppdev->pjScreen, ppdev->lDelta, &rcl, 4);
+}
+
+/*
+ * Rebuild prcl (within the screen) in the composite region: the primary's
+ * pixels, except inside the overlay's rectangle where the primary has the
+ * key colour (or everywhere inside it without a key), which get video. The
+ * video is converted over the whole visible part and the primary's non-key
+ * pixels are then put back with the keyed copy, so both steps run the
+ * routines DdBlt uses, SSE2 included.
+ */
+VOID
+vOverlayComposite(
+    PPDEV ppdev,
+    const RECTL *prcl
+    )
+{
+    PBYTE pjComposite = ppdev->pjScreen + ppdev->ulCompositeOffset;
+    const RECTL *prclDst = &ppdev->rclOverlayDst;
+    const RECTL *prclSrc = &ppdev->rclOverlaySrc;
+    RECTL rclVideo;
+    BOOL bSimd;
+
+    rclVideo.left = max(prcl->left, prclDst->left);
+    rclVideo.top = max(prcl->top, prclDst->top);
+    rclVideo.right = min(prcl->right, prclDst->right);
+    rclVideo.bottom = min(prcl->bottom, prclDst->bottom);
+    if (rclVideo.left >= rclVideo.right || rclVideo.top >= rclVideo.bottom) {
+        vCompositeCopy(ppdev, pjComposite, prcl->left, prcl->top, prcl->right, prcl->bottom);
+        return;
+    }
+
+    /* Around the video: the bands above and below, then to the left and right. */
+    vCompositeCopy(ppdev, pjComposite, prcl->left, prcl->top, prcl->right, rclVideo.top);
+    vCompositeCopy(ppdev, pjComposite, prcl->left, rclVideo.bottom, prcl->right, prcl->bottom);
+    vCompositeCopy(ppdev, pjComposite, prcl->left, rclVideo.top, rclVideo.left, rclVideo.bottom);
+    vCompositeCopy(ppdev, pjComposite, rclVideo.right, rclVideo.top, prcl->right, rclVideo.bottom);
+
+    bSimd = bSimdBegin(ppdev, (ULONG)(rclVideo.right - rclVideo.left) *
+                              (ULONG)(rclVideo.bottom - rclVideo.top));
+    vInitYuvTables();
+    vConvertYuv(pjComposite, ppdev->lDelta, prclDst, &ppdev->Overlay, prclSrc, &rclVideo,
+                bSimd && prclDst->right - prclDst->left >= prclSrc->right - prclSrc->left);
+    if (ppdev->bOverlayKey) {
+        if (bSimd) {
+            vCopyKeySse2(pjComposite, ppdev->lDelta, &rclVideo, ppdev->pjScreen, ppdev->lDelta,
+                         &rclVideo, ppdev->ulOverlayKey);
+        } else {
+            vCopyKey(pjComposite, ppdev->lDelta, &rclVideo, ppdev->pjScreen, ppdev->lDelta,
+                     &rclVideo, ppdev->ulOverlayKey);
+        }
+    }
+    if (bSimd) {
+        vSimdEnd(ppdev);
+    }
+}
+
+/* Stop showing the overlay: the host reads the primary again, all of it. */
+static VOID
+vOverlayHide(
+    PPDEV ppdev
+    )
+{
+    ppdev->bOverlay = FALSE;
+    ppdev->bOverlayLocked = FALSE;
+    ppdev->pvOverlay = NULL;
+    if (!bSetSource(ppdev, 0)) {
+        LOG(("dd overlay: setting the source back to the primary failed\n"));
+    }
+}
+
+/*
+ * After DrvAssertMode(TRUE): the mode set pointed the host at the primary,
+ * and vFlush has just rebuilt the whole composite region, so point it back.
+ */
+VOID
+vOverlayAssertMode(
+    PPDEV ppdev
+    )
+{
+    if (ppdev->bOverlay && !bSetSource(ppdev, ppdev->ulCompositeOffset)) {
+        LOG(("dd overlay: cannot show the composite again; overlay hidden\n"));
+        ppdev->bOverlay = FALSE;
+        ppdev->bOverlayLocked = FALSE;
+        ppdev->pvOverlay = NULL;
+    }
+}
+
+/* Overlay rectangles may reach off the screen, within limits that keep the arithmetic small. */
+static BOOL
+bOverlayDestOk(
+    const RECTL *prcl
+    )
+{
+    return prcl->left < prcl->right && prcl->top < prcl->bottom &&
+           prcl->left >= -0x8000 && prcl->top >= -0x8000 &&
+           prcl->right <= 0x8000 && prcl->bottom <= 0x8000;
+}
+
+/*
+ * Show, move, resize or hide the overlay. Without DDOVER_SHOW or
+ * DDOVER_HIDE the call updates a shown overlay and does nothing to a hidden
+ * one: DirectDraw passes all the parameters again with the next show.
+ */
+static DWORD APIENTRY
+DdUpdateOverlay(
+    PDD_UPDATEOVERLAYDATA lpUpdate
+    )
+{
+    PPDEV ppdev = (PPDEV)lpUpdate->lpDD->dhpdev;
+    PDD_SURFACE_LOCAL lpSrc = lpUpdate->lpDDSrcSurface;
+    DWORD dwFlags = lpUpdate->dwFlags;
+    BOOL bShown = bIsOverlay(ppdev, lpSrc);
+    RECTL rclDst = lpUpdate->rDest;
+    RECTL rclSrc = lpUpdate->rSrc;
+    RECTL rclOld = ppdev->rclOverlayDst;
+    DDSURF surf;
+
+    lpUpdate->ddRVal = VIOGPU_DD_OK;
+    if (dwFlags & DDOVER_HIDE) {
+        if (bShown) {
+            vOverlayHide(ppdev);
+            LOG(("dd overlay hidden\n"));
+        }
+        return DDHAL_DRIVER_HANDLED;
+    }
+    if ((dwFlags & DDOVER_SHOW) == 0 && !bShown) {
+        return DDHAL_DRIVER_HANDLED;
+    }
+    if (!bShown && ppdev->bOverlay) {
+        LOG(("dd overlay refused: another one is shown\n"));
+        lpUpdate->ddRVal = VIOGPU_DDERR_OUTOFCAPS;
+        return DDHAL_DRIVER_HANDLED;
+    }
+
+    if (!ppdev->bOverlayCaps || !bIsPrimary(lpUpdate->lpDDDestSurface) ||
+        (lpSrc->ddsCaps.dwCaps & DDSCAPS_OVERLAY) == 0 || !bGetSurface(ppdev, lpSrc, &surf) ||
+        !FMT_IS_YUV(surf.ulFormat) ||
+        (dwFlags & (DDOVER_KEYSRC | DDOVER_KEYSRCOVERRIDE | DDOVER_ALPHADEST |
+                    DDOVER_ALPHADESTCONSTOVERRIDE | DDOVER_ALPHADESTNEG |
+                    DDOVER_ALPHADESTSURFACEOVERRIDE | DDOVER_ALPHAEDGEBLEND | DDOVER_ALPHASRC |
+                    DDOVER_ALPHASRCCONSTOVERRIDE | DDOVER_ALPHASRCNEG |
+                    DDOVER_ALPHASRCSURFACEOVERRIDE)) != 0 ||
+        ((dwFlags & DDOVER_DDFX) != 0 &&
+         (lpUpdate->overlayFX.dwDDFX & (DDOVERFX_MIRRORLEFTRIGHT | DDOVERFX_MIRRORUPDOWN)) != 0)) {
+        LOG(("dd overlay refused: flags %x\n", dwFlags));
+        lpUpdate->ddRVal = VIOGPU_DDERR_UNSUPPORTED;
+        return DDHAL_DRIVER_HANDLED;
+    }
+    if (!bRectInSurface(&rclSrc, lpSrc) || !bOverlayDestOk(&rclDst)) {
+        LOG(("dd overlay refused: source (%d,%d)-(%d,%d), dest (%d,%d)-(%d,%d)\n",
+             rclSrc.left, rclSrc.top, rclSrc.right, rclSrc.bottom,
+             rclDst.left, rclDst.top, rclDst.right, rclDst.bottom));
+        lpUpdate->ddRVal = VIOGPU_DDERR_INVALIDRECT;
+        return DDHAL_DRIVER_HANDLED;
+    }
+
+    ppdev->Overlay = surf;
+    ppdev->pvOverlay = lpSrc->lpGbl;
+    ppdev->rclOverlaySrc = rclSrc;
+    ppdev->rclOverlayDst = rclDst;
+    ppdev->bOverlayKey = (dwFlags & (DDOVER_KEYDEST | DDOVER_KEYDESTOVERRIDE)) != 0;
+    ppdev->ulOverlayKey = (dwFlags & DDOVER_KEYDESTOVERRIDE)
+                              ? lpUpdate->overlayFX.dckDestColorkey.dwColorSpaceLowValue
+                              : lpUpdate->lpDDDestSurface->ddckCKDestOverlay.dwColorSpaceLowValue;
+
+    if (bShown) {
+        /* Where it was is the primary again (or video, where the two overlap), and where it is now video. */
+        vFlushRect(ppdev, &rclOld);
+        vFlushRect(ppdev, &rclDst);
+    } else {
+        RECTL rclScreen;
+
+        rclScreen.left = 0;
+        rclScreen.top = 0;
+        rclScreen.right = ppdev->cxScreen;
+        rclScreen.bottom = ppdev->cyScreen;
+        ppdev->bOverlay = TRUE;
+        ppdev->bOverlayLocked = FALSE;
+        vOverlayComposite(ppdev, &rclScreen);
+        if (!bSetSource(ppdev, ppdev->ulCompositeOffset)) {
+            ppdev->bOverlay = FALSE;
+            ppdev->pvOverlay = NULL;
+            LOG(("dd overlay refused: the miniport would not show the composite\n"));
+            lpUpdate->ddRVal = VIOGPU_DDERR_GENERIC;
+            return DDHAL_DRIVER_HANDLED;
+        }
+    }
+
+    LOG(("dd overlay %s: format %u, (%d,%d)-(%d,%d) to (%d,%d)-(%d,%d), key %s %06x\n",
+         bShown ? "updated" : "shown", surf.ulFormat, rclSrc.left, rclSrc.top, rclSrc.right,
+         rclSrc.bottom, rclDst.left, rclDst.top, rclDst.right, rclDst.bottom,
+         ppdev->bOverlayKey ? "on" : "off", ppdev->ulOverlayKey & VIOGPU_RGB_MASK));
+    return DDHAL_DRIVER_HANDLED;
+}
+
+/* Move the shown overlay, keeping its size. */
+static DWORD APIENTRY
+DdSetOverlayPosition(
+    PDD_SETOVERLAYPOSITIONDATA lpSetPosition
+    )
+{
+    PPDEV ppdev = (PPDEV)lpSetPosition->lpDD->dhpdev;
+    RECTL rclOld = ppdev->rclOverlayDst;
+    RECTL rclNew;
+
+    lpSetPosition->ddRVal = VIOGPU_DD_OK;
+    if (!bIsOverlay(ppdev, lpSetPosition->lpDDSrcSurface)) {
+        return DDHAL_DRIVER_HANDLED;
+    }
+
+    rclNew.left = lpSetPosition->lXPos;
+    rclNew.top = lpSetPosition->lYPos;
+    rclNew.right = rclNew.left + (rclOld.right - rclOld.left);
+    rclNew.bottom = rclNew.top + (rclOld.bottom - rclOld.top);
+    if (lpSetPosition->lXPos < -0x8000 || lpSetPosition->lYPos < -0x8000 ||
+        lpSetPosition->lXPos > 0x8000 || lpSetPosition->lYPos > 0x8000 || !bOverlayDestOk(&rclNew)) {
+        lpSetPosition->ddRVal = VIOGPU_DDERR_INVALIDRECT;
+        return DDHAL_DRIVER_HANDLED;
+    }
+
+    ppdev->rclOverlayDst = rclNew;
+    vFlushRect(ppdev, &rclOld);
+    vFlushRect(ppdev, &rclNew);
+    return DDHAL_DRIVER_HANDLED;
+}
+
+/*
+ * A surface is going away: if it is the shown overlay, hide it first, since
+ * its memory may be handed to another surface. DirectDraw frees the memory.
+ */
+static DWORD APIENTRY
+DdDestroySurface(
+    PDD_DESTROYSURFACEDATA lpDestroySurface
+    )
+{
+    PPDEV ppdev = (PPDEV)lpDestroySurface->lpDD->dhpdev;
+
+    if (bIsOverlay(ppdev, lpDestroySurface->lpDDSurface)) {
+        LOG(("dd overlay surface destroyed while shown\n"));
+        vOverlayHide(ppdev);
+    }
+    return DDHAL_DRIVER_NOTHANDLED;
 }
 
 /* Mark the ROP in a DirectDraw ROP bit array. */
@@ -1394,8 +1728,8 @@ DrvGetDirectDrawInfo(
         pvmList->dwFlags = VIDMEM_ISLINEAR;
         pvmList->fpStart = ppdev->ulHeapOffset;
         pvmList->fpEnd = ppdev->ulHeapOffset + ppdev->ulHeapBytes - 1;
-        pvmList->ddsCaps.dwCaps = DDSCAPS_OVERLAY | DDSCAPS_TEXTURE | DDSCAPS_ZBUFFER |
-                                  DDSCAPS_3DDEVICE | DDSCAPS_EXECUTEBUFFER;
+        pvmList->ddsCaps.dwCaps = (ppdev->bOverlayCaps ? 0 : DDSCAPS_OVERLAY) | DDSCAPS_TEXTURE |
+                                  DDSCAPS_ZBUFFER | DDSCAPS_3DDEVICE | DDSCAPS_EXECUTEBUFFER;
         pvmList->ddsCapsAlt.dwCaps = pvmList->ddsCaps.dwCaps;
     }
 
@@ -1434,6 +1768,23 @@ DrvGetDirectDrawInfo(
         vSetRop(pHalInfo->ddCaps.dwRops, SRCCOPY);
         pHalInfo->ddCaps.ddsCaps.dwCaps |= DDSCAPS_OFFSCREENPLAIN;
     }
+    if (bHeap && ppdev->bOverlayCaps) {
+        /*
+         * One YUV overlay (12.6), any size and position, with a destination
+         * key or none. Scaling is nearest-neighbour, so any factor will do;
+         * the limits only keep DirectDraw's own checks out of the way.
+         */
+        pHalInfo->ddCaps.dwCaps |= DDCAPS_OVERLAY | DDCAPS_OVERLAYFOURCC | DDCAPS_OVERLAYSTRETCH;
+        pHalInfo->ddCaps.dwCKeyCaps |= DDCKEYCAPS_DESTOVERLAY | DDCKEYCAPS_DESTOVERLAYONEACTIVE;
+        pHalInfo->ddCaps.dwFXCaps |= DDFXCAPS_OVERLAYSTRETCHX | DDFXCAPS_OVERLAYSTRETCHXN |
+                                     DDFXCAPS_OVERLAYSTRETCHY | DDFXCAPS_OVERLAYSTRETCHYN |
+                                     DDFXCAPS_OVERLAYSHRINKX | DDFXCAPS_OVERLAYSHRINKXN |
+                                     DDFXCAPS_OVERLAYSHRINKY | DDFXCAPS_OVERLAYSHRINKYN;
+        pHalInfo->ddCaps.dwMaxVisibleOverlays = 1;
+        pHalInfo->ddCaps.dwMinOverlayStretch = 1;
+        pHalInfo->ddCaps.dwMaxOverlayStretch = 32000;
+        pHalInfo->ddCaps.ddsCaps.dwCaps |= DDSCAPS_OVERLAY;
+    }
     return TRUE;
 }
 
@@ -1465,6 +1816,14 @@ DrvEnableDirectDraw(
         pSurfaceCallBacks->GetBltStatus = DdGetBltStatus;
         pSurfaceCallBacks->dwFlags |= DDHAL_SURFCB32_BLT | DDHAL_SURFCB32_GETBLTSTATUS;
     }
+    if (ppdev->ulHeapBytes != 0 && ppdev->bOverlayCaps) {
+        pSurfaceCallBacks->UpdateOverlay = DdUpdateOverlay;
+        pSurfaceCallBacks->SetOverlayPosition = DdSetOverlayPosition;
+        pSurfaceCallBacks->DestroySurface = DdDestroySurface;
+        pSurfaceCallBacks->dwFlags |= DDHAL_SURFCB32_UPDATEOVERLAY |
+                                      DDHAL_SURFCB32_SETOVERLAYPOSITION |
+                                      DDHAL_SURFCB32_DESTROYSURFACE;
+    }
     return TRUE;
 }
 
@@ -1478,6 +1837,9 @@ DrvDisableDirectDraw(
     ULONG cjReturned;
 
     ppdev->bDdLocked = FALSE;
+    ppdev->bOverlay = FALSE;
+    ppdev->bOverlayLocked = FALSE;
+    ppdev->pvOverlay = NULL;
 
     /* Whatever DirectDraw had the host showing, it is the primary again (12.4). */
     EngDeviceIoControl(ppdev->hDriver, IOCTL_VIOGPU_SET_SOURCE, &ulOffset, sizeof(ulOffset),
