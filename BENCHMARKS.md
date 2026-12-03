@@ -1,6 +1,6 @@
 # Comparing display drivers: this driver, QXL and std VGA
 
-Measurements of this driver against the two other ways to run an XP guest under QEMU, taken on 2 December 2026. The driver is meant for local QEMU windows (SDL or GTK), so what matters most is how quickly and smoothly a change in the guest shows up in that window. Raw drawing throughput comes second.
+Measurements of this driver against the two other ways to run an XP guest under QEMU, taken on 2 and 3 December 2026. The driver is meant for local QEMU windows (SDL or GTK), so what matters most is how quickly and smoothly a change in the guest shows up in that window. Raw drawing throughput comes second.
 
 The same benchmarks ran on two hosts:
 
@@ -11,12 +11,12 @@ The same benchmarks ran on two hosts:
 
 On the physical host:
 
-- **This driver is fastest at getting a single change to an SDL window**: a keystroke in 13 ms median, a scroll or full-screen redraw in 18 ms, against 24–150 ms for QXL and std VGA. It is the only device that shows a 60 frame-a-second animation at close to 60 frames a second in SDL; QEMU reads std VGA and QXL (without a SPICE client) only on its 30 ms display refresh, so they top out near 33.
-- **On GTK it is slower than the others for single changes** (30 ms for a keystroke, against 19 for QXL and 27 for std VGA), though only by a refresh or so. Its own SDL figures show the guest is not the cause: the extra time is in how QEMU's GTK window presents virtio-gpu.
-- **A dialog-sized repaint was slow because of the trips to the host and the miniport, not GDI.** In the main run below, the repaint of about 110 calls took 108 ms in the guest and 118 ms to reach an SDL window, against about 60 ms for QXL and std VGA. Two fixes followed (DESIGN.md section 8):
+- **This driver is fastest at everything in an SDL window**: a keystroke in 15 ms median, a scroll or full-screen redraw in 19–21 ms and a dialog-sized repaint in 27 ms, against 26–150 ms for QXL and std VGA. It is the only device that shows a 60 frame-a-second animation at close to 60 frames a second in SDL; QEMU reads std VGA and QXL (without a SPICE client) only on its 30 ms display refresh, so they top out near 33.
+- **On GTK it is fastest at the repaint, full-screen redraws and the animation's latency, but slower for a keystroke** (25 ms, against 19 for QXL and std VGA), and level with QXL on a scroll. Its own SDL figures show the guest is not the cause: the extra time is in how QEMU's GTK window presents virtio-gpu.
+- **A dialog-sized repaint used to be slow because of the trips to the host and the miniport, not GDI.** In the first run on this host, the repaint of about 110 calls took 108 ms in the guest and 118 ms to reach an SDL window, against about 60 ms for QXL and std VGA. Two fixes followed (DESIGN.md section 8):
   - **Fewer batches.** With the guest's clock at 1 ms ticks, the flush hold-off let a batch go to the host every millisecond, and under SDL each stalled the guest about 1.25 ms while QEMU presented the window. A hold-off that grows during a burst brought the repaint to 80 ms ([details](#the-flush-hold-off-and-the-repaint)).
-  - **No IOCTL per call.** Each call's `EngDeviceIoControl` to the miniport cost about 190 µs. The display driver now leaves its rectangle in shared memory while a batch is pending. The repaint now takes 5 ms in the guest and reaches the window in 22 ms under SDL and 30 ms under GTK, ahead of QXL and std VGA, with single changes unchanged ([details](#the-per-call-ioctl-and-the-shared-slots)).
-- **Throughput: this driver now leads every workload**, at 6–140× QXL and 28–280× std VGA. The shared slots made the small-call workloads (text, fill, lines) 50–100× faster than before ([table](#throughput-frames-per-second-in-the-guest-operations-per-second-in-brackets-where-a-frame-is-several-calls)). The main latency table is from the build before either fix.
+  - **No IOCTL per call.** Each call's `EngDeviceIoControl` to the miniport cost about 190 µs. The display driver now leaves its rectangle in shared memory while a batch is pending. The repaint now takes 3–6 ms in the guest and reaches the window in 22–27 ms under SDL and 26–30 ms under GTK, ahead of QXL and std VGA, with single changes unchanged ([details](#the-per-call-ioctl-and-the-shared-slots)).
+- **Throughput: this driver now leads every workload**, at 6–140× QXL and 28–280× std VGA. The shared slots made the small-call workloads (text, fill, lines) 50–100× faster than before ([table](#throughput-frames-per-second-in-the-guest-operations-per-second-in-brackets-where-a-frame-is-several-calls)).
 - **std VGA and QXL are slow whenever they draw much into video memory**: a full-screen update takes std VGA 120 ms in the guest. Under WHPX on bare metal the guest's video memory behaves as if uncached; this driver never draws into video memory and is unaffected. See [below](#std-vga-and-qxl-under-whpx-on-bare-metal).
 - **DirectDraw:** only this driver accelerates it. QXL's XP driver reports no DirectDraw hardware at all (everything runs in DirectDraw's software emulation), and locking the primary surface fails on both QXL and std VGA.
 
@@ -62,24 +62,26 @@ GTK zooms virtio-gpu's screen to fit its window by default (QEMU does that for d
 
 | Trial | this driver, SDL | QXL, SDL | std VGA, SDL | this driver, GTK | QXL, GTK | std VGA, GTK |
 |---|---|---|---|---|---|---|
-| key | **13.4** / 25 | 23.6 / 38 | 29.7 / 42 | 30.4 / 35 | **19.4** / 29 | 27.4 / 32 |
-| repaint | 118 / 150 | **60.3** / 95 | 63.1 / 77 | 61.6 / 69 | 53.6 / 62 | **53.2** / 61 |
-| scroll | **18.3** / 28 | 26.3 / 39 | 97.7 / 119 | 29.2 / 37 | **24.3** / 37 | 83.3 / 98 |
-| full | **17.8** / 24 | 82.6 / 112 | 149 / 185 | **29.9** / 38 | 71.3 / 86 | 115 / 131 |
-| anim, median latency | **15.0** | 21.1 | 35.5 | **15.1** | 34.6 | 30.3 |
-| anim, frames shown per second | **58.8** | 33.5 | 31.3 | 57.0 | **58.8** | 56.7 |
+| key | **15.0** / 19 | 26.2 / 41 | 27.9 / 41 | 25.0 / 33 | **18.9** / 31 | 19.4 / 24 |
+| repaint | **27.1** / 46 | 60.1 / 98 | 63.4 / 75 | **25.8** / 33 | 49.3 / 62 | 35.8 / 44 |
+| scroll | **20.9** / 27 | 25.6 / 40 | 112 / 129 | 27.8 / 34 | **24.7** / 34 | 71.4 / 81 |
+| full | **18.9** / 26 | 85.1 / 106 | 150 / 174 | **29.5** / 38 | 71.3 / 101 | 107 / 119 |
+| anim, median latency | **10.6** | 18.5 | 36.6 | **15.4** | 28.4 | 26.9 |
+| anim, frames shown per second | **58.8** | 33.2 | 31.7 | 55.5 | 56.1 | **59.7** |
 
 Time the guest spent drawing, median milliseconds (SDL run / GTK run):
 
 | Trial | this driver | QXL | std VGA |
 |---|---|---|---|
-| key | 4.3 / 2.5 | 0.3 / 0.2 | 0.2 / 0.2 |
-| repaint | 108 / 41 | 34 / 22 | 30 / 26 |
-| scroll | 7.5 / 5.3 | 1.3 / 1.2 | 65 / 55 |
-| full | 7.1 / 6.1 | 52 / 40 | 120 / 88 |
-| anim, per frame | 3.4 / 1.1 | 4.6 / 2.9 | 10.6 / 8.5 |
+| key | 3.9 / 1.5 | 0.3 / 0.2 | 0.2 / 0.2 |
+| repaint | 5.8 / 2.9 | 38 / 22 | 30 / 19 |
+| scroll | 5.8 / 4.5 | 1.3 / 1.2 | 81 / 56 |
+| full | 7.4 / 6.7 | 51 / 41 | 123 / 87 |
+| anim, per frame | 2.9 / 1.2 | 4.2 / 3.2 | 8.6 / 8.8 |
 
-Every key, repaint, scroll and full trial was seen in the window. The screen was read every 16.7 ms in every run, so differences below about 10 ms are noise. The host compositor adds up to one refresh to every device alike. These tables are from the driver with a fixed 1 ms flush hold-off and an IOCTL per call; the next two sections have the repaint with the hold-off that grows during a burst and with the shared slots. Raw results: `vm\bench\real-latency\` (not in the repository).
+Every key, repaint, scroll and full trial was seen in the window. The screen was read every 16.7 ms in every run, so differences below about 10 ms are noise. The host compositor adds up to one refresh to every device alike. These tables are from the current driver: a flush hold-off of 1 ms growing to 8 ms during a burst, and the shared slots on. Raw results: `vm\bench\current-latency\` (not in the repository).
+
+The first run on this host, with the driver before both fixes (a fixed 1 ms hold-off and an IOCTL per call), had this driver's repaint at 118 / 150 ms under SDL and 61.6 / 69 under GTK, with 108 and 41 ms in the guest; the next two sections show how each fix got from there to here. Its other figures for this driver were within about 5 ms of the table above, except the GTK key at 30.4. QXL and std VGA ran the same drivers in both runs and agreed within about 10 ms, except std VGA's scroll (97.7 then, 112 now, under SDL; 83.3 then, 71.4 now, under GTK) and its GTK repaint (53.2 then, 35.8 now): run-to-run variation of that size is possible for any device. Raw results of that run: `vm\bench\real-latency\`.
 
 ### The flush hold-off and the repaint
 
@@ -112,7 +114,7 @@ So the hold-off now grows during a burst: 1 ms after the first batch, then twice
 | full, to the window | 16.5 | 18.8 | 16.5 | 32.0 | 33.4 | 31.5 |
 | anim, frames shown per second | 58.2 | 60.3 | 58.5 | 45.8 | 44.3 | 48.8 |
 
-- **The repaint is a third faster to the window under SDL** and its guest time halves. Under GTK it improves by less, to within about 6 ms of QXL and std VGA (53–54 ms in the main run).
+- **The repaint is a third faster to the window under SDL** and its guest time halves. Under GTK it improves by less, to within about 6 ms of QXL and std VGA (53–54 ms in the first run).
 - **Single changes and the animation are unchanged** within the 16.7 ms screen-read interval: each of them sends two batches, and the second goes out after the first 1 ms window as before.
 - **A 16 ms cap gains nothing more** under SDL and was slower under GTK, so 8 ms is the default.
 - GTK's animation showed 44–49 frames a second in all three runs of this session, against 57 in the main run, including with the old behaviour; that is run-to-run variation in the GTK window, not the cap.
@@ -272,7 +274,7 @@ On a real machine, check before trusting small differences:
 ### Next steps
 
 1. ~~Find where this driver's per-call GDI cost goes in the latency run.~~ Done: it was the flush round trips, each stalling the guest while QEMU presents (see [above](#the-flush-hold-off-and-the-repaint)). The rest of the gap was the IOCTL per call, now skipped while a batch is pending (see [the shared slots](#the-per-call-ioctl-and-the-shared-slots)). Still open: where the IOCTL's 190 µs goes (videoprt, IRQL changes or the hypervisor), how much of each batch's 1.25 ms is SDL's present and how much the round trip itself, and the repaint on the VMware host (about 5 ms a call there, not measured since).
-2. Run the full three-device latency comparison again with the current driver; the main table predates both fixes.
-3. Find what QEMU's GTK window adds for virtio-gpu: 11–17 ms on every single change against SDL. std VGA and QXL show no such gap.
+2. ~~Run the full three-device latency comparison again with the current driver.~~ Done ([above](#latency-milliseconds-median--90th-percentile-40-trials-each)). Still open from it: a keystroke takes 3.9 ms in the guest under SDL and 1.5 under GTK, against 0.2–0.3 for QXL and std VGA, for one `TextOut` and its two flushes.
+3. Find what QEMU's GTK window adds for virtio-gpu: 7–11 ms on every single change against SDL. std VGA and QXL show no such gap.
 4. Confirm the uncached-video-memory explanation for std VGA and QXL from inside the guest (time the same copy into video memory mapped cached and uncached), or measure them under KVM.
 5. For a finer view than screen reads give, timestamp in QEMU's own display code (its `-trace` events for the UI) instead of reading the screen.
