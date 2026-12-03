@@ -40,7 +40,9 @@ param(
     [string]$Accel = 'whpx',
 
     [string]$QemuDir = 'C:\Program Files\qemu',
-    [string]$WdkRoot = 'D:\WinDDK\7600.16385.1',
+    [string]$WdkRoot = $(if ($env:WDKROOT) { $env:WDKROOT }
+                         elseif (Test-Path 'D:\WinDDK\7600.16385.1') { 'D:\WinDDK\7600.16385.1' }
+                         else { 'C:\WinDDK\7600.16385.1' }),
     [int]$MemoryMB = 1024,
     [string]$DiskSize = '8G'
 )

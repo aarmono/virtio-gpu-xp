@@ -3,7 +3,8 @@ rem Build both drivers for Windows XP x86 with WDK 7.1.
 rem Usage: build.cmd [fre|chk]   (default: chk)
 setlocal
 
-if not defined WDKROOT set WDKROOT=D:\WinDDK\7600.16385.1
+if not defined WDKROOT if exist D:\WinDDK\7600.16385.1\bin\setenv.bat set WDKROOT=D:\WinDDK\7600.16385.1
+if not defined WDKROOT set WDKROOT=C:\WinDDK\7600.16385.1
 set CFG=%1
 if "%CFG%"=="" set CFG=chk
 
