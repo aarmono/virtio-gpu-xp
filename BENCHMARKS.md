@@ -1,14 +1,21 @@
 # Comparing display drivers: this driver, QXL and std VGA
 
-First measurements of this driver against the two other ways to run an XP guest under QEMU, taken on 2 December 2026. The driver is meant for local QEMU windows (SDL or GTK), so what matters most is how quickly and smoothly a change in the guest shows up in that window. Raw drawing throughput comes second.
+Measurements of this driver against the two other ways to run an XP guest under QEMU, taken on 2 December 2026. The driver is meant for local QEMU windows (SDL or GTK), so what matters most is how quickly and smoothly a change in the guest shows up in that window. Raw drawing throughput comes second.
 
-**Read the numbers with the test machine in mind.** The host was itself a VMware virtual machine with a virtual display adapter, reached over Remote Desktop. RDP paces that desktop at about 30 frames a second, so every screen read took 20–35 ms. Only large differences are trustworthy here. [Running it again](#running-it-again) covers repeating this on real hardware.
+The same benchmarks ran on two hosts:
+
+- **Physical host** (the main results): Xeon E5-1620 v3, Windows 10 Pro 22H2, Radeon RX 580 driving a local 1920×1080 60 Hz display at 100% scaling. The probe read the screen every 16.7 ms, one refresh.
+- **VMware host** (the first run): a VMware virtual machine with a virtual display adapter, reached over Remote Desktop. RDP paced that desktop at about 30 frames a second, so every screen read took 18–35 ms, and WHPX ran nested inside VMware. Its std VGA and QXL numbers are far higher than on bare metal; see [std VGA and QXL under WHPX on bare metal](#std-vga-and-qxl-under-whpx-on-bare-metal).
 
 ## Summary
 
-- **This driver's display path is competitive.** It sends each change to QEMU as soon as it happens. QEMU reads std VGA and QXL (without a SPICE client) only on its 30 ms display refresh. On SDL this driver got single keystrokes to the window fastest.
-- **Every GDI call costs this driver about 5 ms inside the guest, and that is a real problem.** A dialog-sized repaint of about 110 calls takes about half a second before the host sees anything; std VGA and QXL repaint in 34–60 ms. On GTK, where the other two show changes sooner, even a single keystroke is slower on this driver (44 ms median, against 30 for QXL and 26 for std VGA).
-- In the throughput run the same calls cost about 0.8 ms each, still about 3× QXL and 170× std VGA. The latency run differs in two ways: the guest's clock ticks every 1 ms (`timeBeginPeriod(1)`, as XP media players and games commonly set), and a real window draws every update. The likely suspect is the flush path ([display/draw.c](display/draw.c), DESIGN.md section 8): every hooked call sends `IOCTL_VIOGPU_FLUSH`, and with a 1 ms tick the hold-off releases a batch to the host every millisecond. Not confirmed.
+On the physical host:
+
+- **This driver is fastest at getting a single change to an SDL window**: a keystroke in 13 ms median, a scroll or full-screen redraw in 18 ms, against 24–150 ms for QXL and std VGA. It is the only device that shows a 60 frame-a-second animation at close to 60 frames a second in SDL; QEMU reads std VGA and QXL (without a SPICE client) only on its 30 ms display refresh, so they top out near 33.
+- **On GTK it is slower than the others for single changes** (30 ms for a keystroke, against 19 for QXL and 27 for std VGA), though only by a refresh or so. Its own SDL figures show the guest is not the cause: the extra time is in how QEMU's GTK window presents virtio-gpu.
+- **GDI calls still cost this driver about 1 ms each in the SDL latency run.** A dialog-sized repaint of about 110 calls spends 108 ms in the guest and reaches the window in 118 ms, against about 60 ms for QXL and std VGA. Under GTK the same repaint spends 41 ms in the guest (62 ms to the window, close to the others). On the VMware host it was about 5 ms a call. Why SDL and GTK runs differ in the guest is not known.
+- **Throughput: this driver leads every workload but text and lines.** For copies, full-screen updates, readback and DirectDraw it runs 11–94× std VGA and 4–30× QXL, except the screen-to-screen scroll, where it is level with QXL.
+- **std VGA and QXL are slow whenever they draw much into video memory**: a full-screen update takes std VGA 120 ms in the guest. Under WHPX on bare metal the guest's video memory behaves as if uncached; this driver never draws into video memory and is unaffected. See [below](#std-vga-and-qxl-under-whpx-on-bare-metal).
 - **DirectDraw:** only this driver accelerates it. QXL's XP driver reports no DirectDraw hardware at all (everything runs in DirectDraw's software emulation), and locking the primary surface fails on both QXL and std VGA.
 
 ## What was compared
@@ -21,7 +28,7 @@ First measurements of this driver against the two other ways to run an XP guest 
 
 VBEMP (the generic VESA driver, `vbempk\VBE30\XP2003\PNP` from a VBEMPNT collection) was tried on std VGA and left the screen black. QEMU's VBE registers showed 800×600 at 4 bpp, a planar mode that XP's `framebuf.dll` cannot draw. Its VBE 2.0 build did the same.
 
-All runs: QEMU 11.1.0, `qemu-system-x86_64` with WHPX, `-cpu qemu64,-svm`, 1 GB, XP SP3 at 1024×768×32. Each device has its own driver on one guest disk, `vm\xp-bench.qcow2`, and every run is a throwaway (`-snapshot`) boot.
+All runs, on both hosts: QEMU 11.1.0, `qemu-system-x86_64` with WHPX, `-cpu qemu64,-svm`, 1 GB, XP SP3 at 1024×768×32. Each device has its own driver on one guest disk, `vm\xp-bench.qcow2` (the same file on both hosts), and every run is a throwaway (`-snapshot`) boot.
 
 ## Method
 
@@ -47,7 +54,76 @@ GTK zooms virtio-gpu's screen to fit its window by default (QEMU does that for d
 
 `gfxbench [width height] [seconds] [passes]` runs ten workloads flat out, each for 5 seconds, three passes; the tables give medians. A VNC client on the host ([scripts/vncmarker.cs](scripts/vncmarker.cs)) counted how many of the frames drawn reached QEMU's display. That count turned out to say little: QEMU's VNC server sends at most one update per 30 ms, so every device showed about 30 frames a second.
 
-## Results
+## Results on the physical host
+
+### Latency (milliseconds, median / 90th percentile, 40 trials each)
+
+| Trial | this driver, SDL | QXL, SDL | std VGA, SDL | this driver, GTK | QXL, GTK | std VGA, GTK |
+|---|---|---|---|---|---|---|
+| key | **13.4** / 25 | 23.6 / 38 | 29.7 / 42 | 30.4 / 35 | **19.4** / 29 | 27.4 / 32 |
+| repaint | 118 / 150 | **60.3** / 95 | 63.1 / 77 | 61.6 / 69 | 53.6 / 62 | **53.2** / 61 |
+| scroll | **18.3** / 28 | 26.3 / 39 | 97.7 / 119 | 29.2 / 37 | **24.3** / 37 | 83.3 / 98 |
+| full | **17.8** / 24 | 82.6 / 112 | 149 / 185 | **29.9** / 38 | 71.3 / 86 | 115 / 131 |
+| anim, median latency | **15.0** | 21.1 | 35.5 | **15.1** | 34.6 | 30.3 |
+| anim, frames shown per second | **58.8** | 33.5 | 31.3 | 57.0 | **58.8** | 56.7 |
+
+Time the guest spent drawing, median milliseconds (SDL run / GTK run):
+
+| Trial | this driver | QXL | std VGA |
+|---|---|---|---|
+| key | 4.3 / 2.5 | 0.3 / 0.2 | 0.2 / 0.2 |
+| repaint | 108 / 41 | 34 / 22 | 30 / 26 |
+| scroll | 7.5 / 5.3 | 1.3 / 1.2 | 65 / 55 |
+| full | 7.1 / 6.1 | 52 / 40 | 120 / 88 |
+| anim, per frame | 3.4 / 1.1 | 4.6 / 2.9 | 10.6 / 8.5 |
+
+Every key, repaint, scroll and full trial was seen in the window. The screen was read every 16.7 ms in every run, so differences below about 10 ms are noise. The host compositor adds up to one refresh to every device alike. Raw results: `vm\bench\real-latency\` (not in the repository).
+
+### Throughput (frames per second in the guest; operations per second in brackets where a frame is several calls)
+
+Medians of three 5-second passes for every device.
+
+| Workload | this driver | QXL | std VGA |
+|---|---:|---:|---:|
+| text (40 `TextOut` a frame) | 109 (4,367) | 134 (5,338) | **181 (7,219)** |
+| fill (20 64×64 `PatBlt`) | **198 (3,959)** | 148 (2,959) | 115 (2,305) |
+| lines (50 one-pixel lines) | 78.8 (3,938) | 58.9 (2,948) | **275 (13,728)** |
+| scroll (800×600 screen-to-screen copy) | **965** | 946 | 22.1 |
+| blit (320×240 from memory) | **2,018** | 388 | 124 |
+| fullscreen (`SetDIBitsToDevice`, 1024×736) | **1,247** | 41.0 | 13.2 |
+| readback (256×256 screen to memory) | **3,969** | 156 | 349 |
+| DirectDraw blit, 320×240 | **2,111** | 390 (emulated) | 123 (emulated) |
+| DirectDraw stretch to 640×480 | **1,566** | 378 (emulated) | 31.0 (emulated) |
+| DirectDraw primary lock, full screen written | **1,382** | lock fails | lock fails |
+
+Raw results: `vm\bench\real-throughput\`.
+
+### std VGA and QXL under WHPX on bare metal
+
+On the physical host, std VGA's throughput is 20–230× lower than on the VMware host, and QXL's up to 10× lower on the workloads that touch video memory most, while this driver runs 2–3.5× faster. These checks were made with std VGA, headless, frames per second in the guest. On the physical host each figure is one 2-second pass; the VMware row is its single 1-second pass.
+
+| Run | text | scroll | fullscreen | readback |
+|---|---:|---:|---:|---:|
+| VMware host, WHPX | 5,500 | 4,086 | 3,004 | 9,659 |
+| physical host, WHPX, VNC attached | 179 | 22.3 | 12.4 | 337 |
+| physical host, WHPX, no display at all (`-display none`, no VNC) | 167 | 22.2 | 13.0 | 350 |
+| physical host, WHPX, `-cpu qemu64,-svm,-mtrr` | 179 | 21.8 | 12.7 | 365 |
+| physical host, TCG | 521 | 517 | 278 | 2,546 |
+
+- **It is not the display.** With nothing reading the screen the numbers do not change. (QEMU's WHPX code has no dirty-page tracking and marks all of video memory dirty whenever the display is refreshed, but that costs host time, not guest time.)
+- **It is not guest writes trapping to QEMU.** QEMU maps std VGA's video memory (`vga.vram`, at 0xfd000000) into the guest as RAM, and a trace of device writes while the guest drew showed no VGA accesses.
+- **It is specific to the hypervisor.** The same guest on the same host runs 3–21× faster under TCG.
+- **Reads are slow too.** Reading 256 KB back runs at about 90 MB/s, against 670 MB/s under TCG and 2.5 GB/s on the VMware host. That is the speed of uncached memory.
+
+The likely cause: XP maps a display adapter's video memory as uncached device memory, as it does for any PCI memory range, and Hyper-V on bare metal honours that, so every access std VGA and QXL make to video memory is uncached. Nested inside VMware, the outer hypervisor's own mapping most likely overrode it. Hiding MTRRs from the guest changed nothing, which points at the page attributes rather than the MTRRs, though WHPX may not pass that CPU flag on. Not confirmed from inside the guest.
+
+This driver draws into ordinary guest memory and never maps video memory, so it is unaffected. For XP under WHPX on a physical Windows machine, the physical-host tables are what a user sees. Under KVM on Linux, which normally ignores the guest's choice of memory type for this kind of memory, std VGA and QXL probably behave more like the VMware column; not measured.
+
+Raw results: `vm\bench\probe\`.
+
+## Results on the VMware host
+
+These are the first run's numbers. Its screen reads were 18–35 ms apart, and its std VGA and QXL figures do not hold on bare metal ([above](#std-vga-and-qxl-under-whpx-on-bare-metal)).
 
 ### Latency (milliseconds, median / 90th percentile, 40 trials each)
 
@@ -119,6 +195,7 @@ On a real machine, check before trusting small differences:
 
 ### Next steps
 
-1. Find where this driver's ~5 ms per GDI call goes. Compare the miniport's flush counters (`IOCTL_VIOGPU_FLUSH_CONTROL`) in the latency run with and without `timeBeginPeriod(1)`, and try the hold-off at 0 and at a few milliseconds.
-2. Repeat the latency runs on the real machine to resolve the single-change rows, where the differences here are within the screen-read interval.
-3. For a finer view than screen reads give, timestamp in QEMU's own display code (its `-trace` events for the UI) instead of reading the screen.
+1. Find where this driver's per-call GDI cost goes: about 1 ms a call in the SDL latency run on the physical host, 0.4 ms under GTK, and about 5 ms on the VMware host. Compare the miniport's flush counters (`IOCTL_VIOGPU_FLUSH_CONTROL`) in the latency run with and without `timeBeginPeriod(1)`, and try the hold-off at 0 and at a few milliseconds.
+2. Find what QEMU's GTK window adds for virtio-gpu: 11–17 ms on every single change against SDL. std VGA and QXL show no such gap.
+3. Confirm the uncached-video-memory explanation for std VGA and QXL from inside the guest (time the same copy into video memory mapped cached and uncached), or measure them under KVM.
+4. For a finer view than screen reads give, timestamp in QEMU's own display code (its `-trace` events for the UI) instead of reading the screen.
