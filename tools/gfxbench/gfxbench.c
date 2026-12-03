@@ -4,8 +4,12 @@
  *
  *     gfxbench [width height] [seconds] [passes]
  *
- * It uses only GDI and DirectDraw calls that every display driver serves,
- * never this driver's escapes. With width and height it sets that mode at
+ * It uses only GDI and DirectDraw calls that every display driver serves to
+ * draw. The one exception is in latency mode: if the driver answers
+ * QUERYESCSUPPORT for this driver's flush-control escape, gfxbench reads the
+ * flush counters around each trial and, if asked, sets the flush hold-off
+ * (DESIGN.md section 8). Other drivers are not sent that escape, so they
+ * draw exactly as before. With width and height it sets that mode at
  * 32bpp for the run (default: keep the current mode). Each workload runs for
  * `seconds` (default 5), and the whole set `passes` times (default 3), timed
  * with the performance counter.
@@ -41,6 +45,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ddraw.h>
+#include <winioctl.h>
+#include "viogpu_ioctl.h"
 
 #define MARKER_X        16
 #define MARKER_Y        12
@@ -763,6 +769,13 @@ RunWorkload(
  * is what a person at the window would wait. The anim trial instead draws a
  * 320x240 animation paced at 60 frames a second, as a window drag or a video
  * would, to see how many frames reach the window and how evenly.
+ *
+ * On this driver each trial type also ends with
+ *     FLUSH id=N trial=NAME trials=T requests=R submits=S rects=X timer=F
+ * the miniport's flush counters over its trials (DESIGN.md section 8): how
+ * many batches, and rectangles in them, the host was sent. Trailing
+ * "hold-off ms" and "burst cap ms" arguments set the hold-off and how far it
+ * may grow during a burst for the run, and put them back after.
  */
 
 typedef struct _LATENCY {
@@ -806,6 +819,30 @@ static const LATENCY g_latency[] = {
 #define LATENCY_COUNT (sizeof(g_latency) / sizeof(g_latency[0]))
 #define ANIM_PERIOD_US 16667
 
+/* TRUE when the driver offers this driver's flush-control escape. */
+static BOOL g_flushControl;
+
+/* Read the flush counters, setting the hold-off and its burst cap unless they are KEEP. */
+static BOOL
+FlushControl(
+    BENCH *b,
+    ULONG holdOffMs,
+    ULONG burstMaxMs,
+    VIOGPU_FLUSH_STATS *stats
+    )
+{
+    VIOGPU_FLUSH_CONTROL control;
+
+    if (!g_flushControl) {
+        return FALSE;
+    }
+    control.HoldOffMs = holdOffMs;
+    control.Note = 0;
+    control.BurstMaxMs = burstMaxMs;
+    return ExtEscape(b->dc, VIOGPU_ESCAPE_FLUSH_CONTROL, sizeof(control), (LPCSTR)&control,
+                     sizeof(*stats), (LPSTR)stats) > 0;
+}
+
 static void
 SerialMark(
     char kind,
@@ -837,6 +874,9 @@ RunLatency(
     LARGE_INTEGER t1;
     LONGLONG next;
     DWORD n;
+    VIOGPU_FLUSH_STATS before;
+    VIOGPU_FLUSH_STATS after;
+    BOOL counted;
 
     b->seed = 12345;
     b->id = id;
@@ -849,6 +889,8 @@ RunLatency(
     Report("BEGIN id=%d trial=%s trials=%lu\n", id, l->name, trials);
     Sleep(500);
 
+    /* Counted outside the timed part of every trial: they cover only its drawing. */
+    counted = FlushControl(b, VIOGPU_HOLDOFF_KEEP, VIOGPU_HOLDOFF_KEEP, &before);
     QueryPerformanceFrequency(&frequency);
     QueryPerformanceCounter(&started);
     next = started.QuadPart;
@@ -874,6 +916,11 @@ RunLatency(
         GdiFlush();
         QueryPerformanceCounter(&t1);
         SerialMark('E', id, n, (DWORD)((t1.QuadPart - t0.QuadPart) * 1000000 / frequency.QuadPart));
+    }
+    if (counted && FlushControl(b, VIOGPU_HOLDOFF_KEEP, VIOGPU_HOLDOFF_KEEP, &after)) {
+        Report("FLUSH id=%d trial=%s trials=%lu requests=%lu submits=%lu rects=%lu timer=%lu\n",
+               id, l->name, trials, after.Requests - before.Requests, after.Submits - before.Submits,
+               after.Rects - before.Rects, after.TimerFires - before.TimerFires);
     }
     if (l->cleanup != NULL) {
         l->cleanup(b);
@@ -998,6 +1045,15 @@ SetMode(
     return TRUE;
 }
 
+/* A millisecond argument; "-" leaves the driver's setting as it is. */
+static ULONG
+MsArgument(
+    const char *text
+    )
+{
+    return lstrcmpA(text, "-") == 0 ? VIOGPU_HOLDOFF_KEEP : strtoul(text, NULL, 10);
+}
+
 int __cdecl
 main(
     int argc,
@@ -1018,6 +1074,10 @@ main(
     BOOL modeChanged = FALSE;
     BOOL latency = FALSE;
     DWORD trials = 40;
+    ULONG holdOff = VIOGPU_HOLDOFF_KEEP;
+    ULONG burstMax = VIOGPU_HOLDOFF_KEEP;
+    VIOGPU_FLUSH_STATS original;
+    BOOL restoreHoldOff = FALSE;
 
     ZeroMemory(b, sizeof(*b));
     if (argc > 1 && lstrcmpiA(argv[1], "latency") == 0) {
@@ -1034,6 +1094,12 @@ main(
         if (argc > argument) {
             trials = (DWORD)atoi(argv[argument]);
         }
+        if (argc > argument + 1) {
+            holdOff = MsArgument(argv[argument + 1]);
+        }
+        if (argc > argument + 2) {
+            burstMax = MsArgument(argv[argument + 2]);
+        }
     } else {
         if (argc > argument) {
             seconds = (DWORD)atoi(argv[argument]);
@@ -1044,7 +1110,7 @@ main(
     }
     if (seconds == 0 || passes <= 0 || trials == 0) {
         printf("usage: gfxbench [width height] [seconds] [passes]\n"
-               "       gfxbench latency [width height] [trials]\n");
+               "       gfxbench latency [width height] [trials] [hold-off ms|-] [burst cap ms|-]\n");
         return 2;
     }
 
@@ -1091,6 +1157,22 @@ main(
         Report("GFXBENCH latency mode=%dx%dx%d trials=%lu\n", b->width, b->height,
                b->bitsPerPixel, trials);
         ReportDriver();
+        {
+            ULONG escape = VIOGPU_ESCAPE_FLUSH_CONTROL;
+
+            g_flushControl = ExtEscape(b->dc, QUERYESCSUPPORT, sizeof(escape), (LPCSTR)&escape,
+                                       0, NULL) > 0;
+        }
+        if (FlushControl(b, VIOGPU_HOLDOFF_KEEP, VIOGPU_HOLDOFF_KEEP, &original)) {
+            VIOGPU_FLUSH_STATS now;
+
+            restoreHoldOff = holdOff != VIOGPU_HOLDOFF_KEEP || burstMax != VIOGPU_HOLDOFF_KEEP;
+            FlushControl(b, holdOff, burstMax, &now);
+            Report("FLUSH holdoff=%lu burst=%lu was=%lu/%lu\n", now.HoldOffMs, now.BurstMaxMs,
+                   original.HoldOffMs, original.BurstMaxMs);
+        } else if (holdOff != VIOGPU_HOLDOFF_KEEP) {
+            Report("FLUSH unavailable: hold-off %lu not set\n", holdOff);
+        }
         timeBeginPeriod(1);
         /* A marker for the host to find the screen by, then a quiet screen. */
         DrawMarker(b, IDLE_WORKLOAD, 0);
@@ -1100,6 +1182,9 @@ main(
             RunLatency(b, id, g_latency[id].paced ? trials * 5 : trials);
         }
         timeEndPeriod(1);
+        if (restoreHoldOff) {
+            FlushControl(b, original.HoldOffMs, original.BurstMaxMs, &original);
+        }
         Report("DONE\n");
     } else {
         Report("GFXBENCH mode=%dx%dx%d seconds=%lu passes=%d\n", b->width, b->height,

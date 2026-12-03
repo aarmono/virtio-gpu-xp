@@ -174,6 +174,7 @@ FlushControl(
 
     control.HoldOffMs = holdOffMs;
     control.Note = note;
+    control.BurstMaxMs = VIOGPU_HOLDOFF_KEEP;
     result = ExtEscape(dc, VIOGPU_ESCAPE_FLUSH_CONTROL, sizeof(control), (LPCSTR)&control,
                        sizeof(*stats), (LPSTR)stats);
     ReleaseDC(NULL, dc);

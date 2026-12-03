@@ -82,10 +82,12 @@ typedef struct _VIOGPU_PREFERRED_MODE {
 typedef struct _VIOGPU_FLUSH_CONTROL {
     ULONG HoldOffMs;    /* 0 turns the hold-off off; VIOGPU_HOLDOFF_KEEP only reads */
     ULONG Note;         /* written to the debug log with the counters */
+    ULONG BurstMaxMs;   /* longest hold-off during a burst; at or below HoldOffMs keeps it fixed; KEEP leaves it */
 } VIOGPU_FLUSH_CONTROL;
 
 typedef struct _VIOGPU_FLUSH_STATS {
     ULONG HoldOffMs;    /* in effect after this call */
+    ULONG BurstMaxMs;   /* in effect after this call */
     ULONG Requests;     /* IOCTL_VIOGPU_FLUSH calls with a non-empty rectangle */
     ULONG Submits;      /* batches put on the control queue (one kick each) */
     ULONG Rects;        /* rectangles in those batches */

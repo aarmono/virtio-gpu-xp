@@ -186,6 +186,14 @@ C_ASSERT(VIOGPU_FLUSH_SLOTS * VIOGPU_SLOT_BYTES <= VIOGPU_PAGE_SIZE);
 #define VIOGPU_FLUSH_HOLDOFF_MS 1
 
 /*
+ * While drawing keeps arriving within the hold-off, each window is twice the
+ * last, up to this cap; a window that catches nothing ends the burst and the
+ * next one is VIOGPU_FLUSH_HOLDOFF_MS again (DESIGN.md section 8). A cap at
+ * or below the hold-off keeps it fixed.
+ */
+#define VIOGPU_FLUSH_BURST_MAX_MS 8
+
+/*
  * Control-queue descriptors are assigned statically, so the head index in a
  * used-ring entry says which request completed.
  */
@@ -245,7 +253,10 @@ typedef struct _VIOGPU_DEVICE_EXTENSION {
     ULONG FlushInFlight;        /* flush pairs on the queue; 0 when idle */
     ULONG NumPending;           /* rectangles in Pending[] to send next */
     VIOGPU_RECT Pending[VIOGPU_FLUSH_SLOTS];
-    ULONG HoldOffMs;
+    ULONG HoldOffMs;            /* the first window after idle; 0 turns the hold-off off */
+    ULONG BurstMaxMs;           /* the longest window during a burst */
+    ULONG HoldOffNowMs;         /* the window last set */
+    BOOLEAN BurstContinues;     /* the last window ended with requests waiting */
     ULONG FlushRequests;
     ULONG FlushSubmits;
     ULONG FlushRects;
@@ -628,14 +639,33 @@ ViogpuSubmitPendingFlush(
                    Ext->FlushSubmits, Ext->FlushRects, Ext->FlushTimerFires));
     }
 
-    /* Whatever is drawn before the timer fires goes out as the next batch. */
+    /*
+     * Whatever is drawn before the timer fires goes out as the next batch.
+     * Each batch is a round trip that stalls the guest while the host shows
+     * it, so a long burst gets longer windows and fewer batches; a burst's
+     * first window stays short so that small updates are not held back.
+     */
     if (Ext->HoldOffMs != 0 && Ext->TimerReady) {
         LARGE_INTEGER due;
+        ULONG ms = Ext->HoldOffMs;
 
-        due.QuadPart = -(LONGLONG)Ext->HoldOffMs * 10000;   /* relative, 100 ns units */
+        if (Ext->BurstContinues) {
+            ULONG cap = Ext->BurstMaxMs > Ext->HoldOffMs ? Ext->BurstMaxMs : Ext->HoldOffMs;
+
+            ms = Ext->HoldOffNowMs * 2;
+            if (ms < Ext->HoldOffMs) {
+                ms = Ext->HoldOffMs;
+            }
+            if (ms > cap) {
+                ms = cap;
+            }
+        }
+        Ext->HoldOffNowMs = ms;
+        due.QuadPart = -(LONGLONG)ms * 10000;   /* relative, 100 ns units */
         Ext->HoldOffActive = TRUE;
         KeSetTimer(Ext->HoldOffTimer, due, Ext->HoldOffDpc);
     }
+    Ext->BurstContinues = FALSE;
 }
 
 /* Send what is pending unless a batch is in flight or the hold-off is running. Lock held. */
@@ -667,6 +697,8 @@ ViogpuHoldOffDpc(
     VideoPortAcquireSpinLockAtDpcLevel(ext, ext->Lock);
     ext->HoldOffActive = FALSE;
     ext->FlushTimerFires++;
+    /* Drawing arrived during the window: the burst goes on (sent now or at completion). */
+    ext->BurstContinues = (BOOLEAN)(ext->NumPending != 0);
     ViogpuTrySubmitFlush(ext);
     VideoPortReleaseSpinLockFromDpcLevel(ext, ext->Lock);
 }
@@ -1031,11 +1063,12 @@ ViogpuSetSource(
     return ok;
 }
 
-/* IOCTL_VIOGPU_FLUSH_CONTROL: report the counters; optionally set the hold-off. */
+/* IOCTL_VIOGPU_FLUSH_CONTROL: report the counters; optionally set the hold-off and its burst cap. */
 static VOID
 ViogpuFlushControl(
     PVIOGPU_DEVICE_EXTENSION Ext,
     ULONG HoldOffMs,
+    ULONG BurstMaxMs,
     ULONG Note,
     VIOGPU_FLUSH_STATS *Stats
     )
@@ -1048,7 +1081,11 @@ ViogpuFlushControl(
     if (HoldOffMs != VIOGPU_HOLDOFF_KEEP) {
         Ext->HoldOffMs = HoldOffMs > VIOGPU_HOLDOFF_MAX_MS ? VIOGPU_HOLDOFF_MAX_MS : HoldOffMs;
     }
+    if (BurstMaxMs != VIOGPU_HOLDOFF_KEEP) {
+        Ext->BurstMaxMs = BurstMaxMs > VIOGPU_HOLDOFF_MAX_MS ? VIOGPU_HOLDOFF_MAX_MS : BurstMaxMs;
+    }
     Stats->HoldOffMs = Ext->HoldOffMs;
+    Stats->BurstMaxMs = Ext->BurstMaxMs;
     Stats->Requests = Ext->FlushRequests;
     Stats->Submits = Ext->FlushSubmits;
     Stats->Rects = Ext->FlushRects;
@@ -1056,8 +1093,8 @@ ViogpuFlushControl(
     Stats->SourceOffset = Ext->SourceOffset;
     VideoPortReleaseSpinLock(Ext, Ext->Lock, irql);
 
-    ViogpuLog(("flush control: note %u, hold-off %u ms, %u requests, %u submits, %u rects, %u timer\n",
-               Note, Stats->HoldOffMs, Stats->Requests, Stats->Submits, Stats->Rects,
+    ViogpuLog(("flush control: note %u, hold-off %u ms (burst %u ms), %u requests, %u submits, %u rects, %u timer\n",
+               Note, Stats->HoldOffMs, Stats->BurstMaxMs, Stats->Requests, Stats->Submits, Stats->Rects,
                Stats->TimerFires));
 }
 
@@ -1882,6 +1919,7 @@ ViogpuFindAdapter(
     ext->SlotBuf = ext->Dma + VIOGPU_SLOT_PAGE_OFFSET;
     ext->SlotBufPa = ext->DmaPa + VIOGPU_SLOT_PAGE_OFFSET;
     ext->HoldOffMs = VIOGPU_FLUSH_HOLDOFF_MS;
+    ext->BurstMaxMs = VIOGPU_FLUSH_BURST_MAX_MS;
     KeInitializeTimer(ext->HoldOffTimer);
     KeInitializeDpc(ext->HoldOffDpc, ViogpuHoldOffDpc, ext);
     ext->TimerReady = TRUE;
@@ -2200,6 +2238,7 @@ ViogpuStartIO(
         VIOGPU_FLUSH_CONTROL *in = RequestPacket->InputBuffer;
         VIOGPU_FLUSH_STATS *out = RequestPacket->OutputBuffer;
         ULONG holdOffMs;
+        ULONG burstMaxMs;
         ULONG note;
 
         if (RequestPacket->InputBufferLength < sizeof(*in) ||
@@ -2209,8 +2248,9 @@ ViogpuStartIO(
         }
         /* The IOCTL is buffered: *in and *out are the same memory. */
         holdOffMs = in->HoldOffMs;
+        burstMaxMs = in->BurstMaxMs;
         note = in->Note;
-        ViogpuFlushControl(ext, holdOffMs, note, out);
+        ViogpuFlushControl(ext, holdOffMs, burstMaxMs, note, out);
         information = sizeof(*out);
         status = NO_ERROR;
         break;

@@ -12,6 +12,16 @@
 
         .\scripts\latency.ps1                          # all devices, sdl and gtk
         .\scripts\latency.ps1 -Vga virtio -Ui sdl -Trials 20
+        .\scripts\latency.ps1 -Vga virtio -Ui sdl -HoldOff 0,1,8,16 -BurstMax 0
+        .\scripts\latency.ps1 -Vga virtio -Ui sdl -BurstMax 1,8,16
+
+    -HoldOff and -BurstMax run this driver once per combination, with the
+    miniport's flush hold-off (the first window after idle) and the most it
+    may grow to during a burst set to those many milliseconds (DESIGN.md
+    section 8); a cap at or below the hold-off keeps it fixed. Leave one out
+    to keep the driver's own value. QXL and std VGA ignore both and run once.
+    For this driver the summary also gives the batches and rectangles sent to
+    the host per trial.
 
     Trials (gfxbench.c, "gfxbench latency"), each from a quiet screen:
         key       one character drawn
@@ -28,6 +38,8 @@ param(
     [ValidateSet('virtio', 'qxl', 'std')][string[]]$Vga = @('virtio', 'qxl', 'std'),
     [ValidateSet('sdl', 'gtk')][string[]]$Ui = @('sdl', 'gtk'),
     [int]$Trials = 40,
+    [ValidateRange(0, 100)][int[]]$HoldOff,
+    [ValidateRange(0, 100)][int[]]$BurstMax,
     [string]$Disk,
     [int]$BootSeconds = 75,
     [string]$OutDir
@@ -49,6 +61,7 @@ function Get-Percentile([double[]]$values, [double]$p) {
 
 function Read-Latency([string]$path) {
     $starts = @{}; $guest = @{}; $seen = @{}; $names = @{}; $driver = ''; $note = ''
+    $flush = @{}; $holdOffMs = $null; $burstMaxMs = $null
     foreach ($line in Get-Content $path) {
         if ($line.StartsWith('#')) { if ($line -match 'captures') { $note = $line.TrimStart('# ') }; continue }
         $parts = $line.Split(',', 3)
@@ -63,6 +76,14 @@ function Read-Latency([string]$path) {
             elseif ($text -match '^E (\d+) (\d+) (\d+)') { $guest["$($Matches[1])/$($Matches[2])"] = [double]$Matches[3] / 1000 }
             elseif ($text -match '^BEGIN id=(\d+) trial=(\S+)') { $names[[int]$Matches[1]] = $Matches[2] }
             elseif ($text -match '^DRIVER (.*)$') { $driver = $Matches[1] }
+            elseif ($text -match '^FLUSH holdoff=(\d+)(?: burst=(\d+))?') {
+                $holdOffMs = [int]$Matches[1]
+                if ($Matches[2]) { $burstMaxMs = [int]$Matches[2] }
+            }
+            elseif ($text -match '^FLUSH id=(\d+) .*trials=(\d+) requests=(\d+) submits=(\d+) rects=(\d+)') {
+                $n = [double]$Matches[2]
+                $flush[[int]$Matches[1]] = @{ Requests = $Matches[3] / $n; Submits = $Matches[4] / $n; Rects = $Matches[5] / $n }
+            }
         }
     }
     foreach ($id in ($names.Keys | Sort-Object)) {
@@ -83,41 +104,66 @@ function Read-Latency([string]$path) {
             ShownFps = if ($span -and $span.Maximum -gt $span.Minimum) { $lat.Count * 1000 / ($span.Maximum - $span.Minimum) } else { $null }
             GapP90 = Get-Percentile $intervals 0.9; GapMax = ($intervals | Measure-Object -Maximum).Maximum
             Capture = $note
+            HoldOffMs = $holdOffMs
+            BurstMaxMs = $burstMaxMs
+            RequestsPerTrial = if ($flush.ContainsKey($id)) { $flush[$id].Requests } else { $null }
+            SubmitsPerTrial = if ($flush.ContainsKey($id)) { $flush[$id].Submits } else { $null }
+            RectsPerTrial = if ($flush.ContainsKey($id)) { $flush[$id].Rects } else { $null }
         }
     }
 }
 
 $results = @()
 foreach ($device in $Vga) {
+    # Only this driver has a hold-off. Each setting is (hold-off, burst cap);
+    # $null leaves a value at the driver's own.
+    $settings = New-Object System.Collections.ArrayList
+    $holdOffs = @($null); $caps = @($null)
+    if ($device -eq 'virtio') {
+        if ($HoldOff.Count -gt 0) { $holdOffs = $HoldOff }
+        if ($BurstMax.Count -gt 0) { $caps = $BurstMax }
+    }
+    foreach ($h in $holdOffs) { foreach ($m in $caps) { [void]$settings.Add(@($h, $m)) } }
     foreach ($display in $Ui) {
-        $csv = Join-Path $OutDir "$device-$display.csv"
-        Write-Host "== $device on $display"
-        # GTK zooms virtio-gpu's screen to fit its window by default (QEMU does
-        # that for devices that take the host's size hints); show it 1:1 like
-        # the others, or the marker is scaled and cannot be read.
-        $options = if ($display -eq 'gtk') { 'zoom-to-fit=off' } else { '' }
-        $started = Start-TestVm -Vga $device -Disk $Disk -Config fre -Display $display -DisplayOptions $options `
-            -ExtraArgs "-serial tcp:127.0.0.1:$serialPort,server=on,wait=off"
-        Write-Host "   $started"
-        $qemuPid = (Get-TestQemuProcess | Select-Object -First 1).Id
-        $timeout = $BootSeconds + 120 + $Trials * 2
-        $probe = Start-Process powershell.exe -PassThru -WindowStyle Hidden -ArgumentList @(
-            '-NoProfile', '-Command',
-            "Add-Type -Path '$PSScriptRoot\latency.cs'; [LatencyProbe]::Run($qemuPid, $serialPort, '$csv', $timeout)")
-        try {
-            Start-Sleep $BootSeconds
-            Invoke-GuestRun "e:\gfxbench.exe latency 1024 768 $Trials"
-            if (-not $probe.WaitForExit(($timeout - $BootSeconds) * 1000)) {
-                Write-Warning "$device/$display`: no DONE from the guest"
-                Save-Screenshot "latency-$device-$display-timeout" | Write-Host
-                $probe.Kill()
+        foreach ($setting in $settings) {
+            $h = $setting[0]; $m = $setting[1]
+            $suffix = ''; $label = ''; $arguments = ''
+            if ($null -ne $h) { $suffix += "-h$h"; $label += ", hold-off $h ms" }
+            if ($null -ne $m) { $suffix += "-b$m"; $label += ", burst cap $m ms" }
+            if ($null -ne $h -or $null -ne $m) {
+                $arguments = " $(if ($null -ne $h) { $h } else { '-' }) $(if ($null -ne $m) { $m } else { '-' })"
             }
-        } finally {
-            Stop-TestVm
-        }
-        foreach ($row in @(Read-Latency $csv)) {
-            $row | Add-Member Vga $device -PassThru | Add-Member Ui $display
-            $results += $row
+            $csv = Join-Path $OutDir "$device-$display$suffix.csv"
+            Write-Host "== $device on $display$label"
+            # GTK zooms virtio-gpu's screen to fit its window by default (QEMU does
+            # that for devices that take the host's size hints); show it 1:1 like
+            # the others, or the marker is scaled and cannot be read.
+            $options = if ($display -eq 'gtk') { 'zoom-to-fit=off' } else { '' }
+            $started = Start-TestVm -Vga $device -Disk $Disk -Config fre -Display $display -DisplayOptions $options `
+                -ExtraArgs "-serial tcp:127.0.0.1:$serialPort,server=on,wait=off"
+            Write-Host "   $started"
+            $qemuPid = (Get-TestQemuProcess | Select-Object -First 1).Id
+            $timeout = $BootSeconds + 120 + $Trials * 2
+            $probe = Start-Process powershell.exe -PassThru -WindowStyle Hidden -ArgumentList @(
+                '-NoProfile', '-Command',
+                "Add-Type -Path '$PSScriptRoot\latency.cs'; [LatencyProbe]::Run($qemuPid, $serialPort, '$csv', $timeout)")
+            try {
+                Start-Sleep $BootSeconds
+                $command = "e:\gfxbench.exe latency 1024 768 $Trials"
+                $command += $arguments
+                Invoke-GuestRun $command
+                if (-not $probe.WaitForExit(($timeout - $BootSeconds) * 1000)) {
+                    Write-Warning "$device/$display$suffix`: no DONE from the guest"
+                    Save-Screenshot "latency-$device-$display$suffix-timeout" | Write-Host
+                    $probe.Kill()
+                }
+            } finally {
+                Stop-TestVm
+            }
+            foreach ($row in @(Read-Latency $csv)) {
+                $row | Add-Member Vga $device -PassThru | Add-Member Ui $display
+                $results += $row
+            }
         }
     }
 }
@@ -125,16 +171,19 @@ foreach ($device in $Vga) {
 $results | Export-Csv (Join-Path $OutDir 'results.csv') -NoTypeInformation
 $fmt = { param($v) if ($null -eq $v) { 'n/a' } else { '{0:N1}' -f $v } }
 $md = @("# Display latency in a local QEMU window, $(Get-Date -Format 'yyyy-MM-dd HH:mm')", '',
-        'Milliseconds from the guest starting a change to it showing in the window. Guest = time the guest spent drawing it.', '',
-        '| device | ui | trial | shown | median | p90 | max | guest | anim fps | anim gap p90 / max |',
-        '|---|---|---|---:|---:|---:|---:|---:|---:|---:|')
+        'Milliseconds from the guest starting a change to it showing in the window. Guest = time the guest spent drawing it.',
+        'Hold-off (first window / burst cap, ms), batches and rects: this driver only; batches and rectangles sent to the host per trial (anim: per frame).', '',
+        '| device | ui | hold-off | trial | shown | median | p90 | max | guest | batches | rects | anim fps | anim gap p90 / max |',
+        '|---|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|')
 foreach ($r in $results) {
     $anim = $r.Trial -eq 'anim'
-    $md += "| $($r.Vga) | $($r.Ui) | $($r.Trial) | $($r.Shown)/$($r.Count) | $(& $fmt $r.LatMedian) | $(& $fmt $r.LatP90) | $(& $fmt $r.LatMax) | $(& $fmt $r.GuestMedian) | " +
+    $md += "| $($r.Vga) | $($r.Ui) | $(if ($null -ne $r.HoldOffMs) { "$($r.HoldOffMs)$(if ($null -ne $r.BurstMaxMs) { " / $($r.BurstMaxMs)" })" }) | $($r.Trial) | $($r.Shown)/$($r.Count) | $(& $fmt $r.LatMedian) | $(& $fmt $r.LatP90) | $(& $fmt $r.LatMax) | $(& $fmt $r.GuestMedian) | " +
+           "$(if ($null -ne $r.SubmitsPerTrial) { & $fmt $r.SubmitsPerTrial }) | $(if ($null -ne $r.RectsPerTrial) { & $fmt $r.RectsPerTrial }) | " +
            "$(if ($anim) { & $fmt $r.ShownFps } else { '' }) | $(if ($anim) { "$(& $fmt $r.GapP90) / $(& $fmt $r.GapMax)" } else { '' }) |"
 }
 $md += ''
-$md += ($results | Select-Object Vga, Ui, Driver, Capture -Unique | ForEach-Object { "- $($_.Vga)/$($_.Ui): driver ``$($_.Driver)``; $($_.Capture)" })
+$md += ($results | Select-Object Vga, Ui, HoldOffMs, BurstMaxMs, Driver, Capture -Unique | ForEach-Object {
+    "- $($_.Vga)/$($_.Ui)$(if ($null -ne $_.HoldOffMs) { ", hold-off $($_.HoldOffMs) ms" })$(if ($null -ne $_.BurstMaxMs) { ", burst cap $($_.BurstMaxMs) ms" }): driver ``$($_.Driver)``; $($_.Capture)" })
 $md | Set-Content (Join-Path $OutDir 'summary.md') -Encoding utf8
 $md | Write-Host
 Write-Host "`nResults in $OutDir"
