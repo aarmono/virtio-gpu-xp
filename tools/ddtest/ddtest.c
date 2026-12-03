@@ -25,6 +25,12 @@
  * a 1x1 PatBlt into memory and one on the screen, at the default clock tick
  * and at 1 ms.
  *
+ * "ddtest ioctl [count]" splits an escape that reaches the miniport into
+ * stages by the time stamp counter (user mode, display driver, videoprt,
+ * HwStartIO and back), then times single operations inside HwStartIO: an
+ * IRQL change, an interrupt sync, the performance counter, an MMIO read and
+ * a port read, each of which may exit to the hypervisor or to QEMU.
+ *
  * "ddtest pointer [count]" times SetCursorPos and SetCursor, which reach the
  * driver's DrvMovePointer and DrvSetPointerShape, with the pointer shown and
  * hidden and moves sent through the shared gate or the IOCTL, next to an
@@ -471,6 +477,190 @@ Calls(
     DeleteDC(mem);
     ReleaseDC(NULL, screen);
     Report("calls: done\n");
+    return 0;
+}
+
+/* ---- "ddtest ioctl": where an escape that reaches the miniport spends its time ---- */
+
+static int __cdecl
+CompareDouble(
+    const void *a,
+    const void *b
+    )
+{
+    double x = *(const double *)a;
+    double y = *(const double *)b;
+
+    return x < y ? -1 : x > y ? 1 : 0;
+}
+
+/* Sort the values and report the minimum, median, 90th percentile and mean. */
+static void
+ReportSpread(
+    const char *name,
+    double *values,
+    DWORD count
+    )
+{
+    double sum = 0;
+    DWORD i;
+
+    for (i = 0; i < count; i++) {
+        sum += values[i];
+    }
+    qsort(values, count, sizeof(*values), CompareDouble);
+    Report("%-38s %9.2f %9.2f %9.2f %9.2f\n", name, values[0], values[count / 2],
+           values[count * 9 / 10], sum / (double)count);
+}
+
+static BOOL
+ProbeCall(
+    HDC dc,
+    ULONG test,
+    ULONG count,
+    VIOGPU_PROBE *probe,
+    ULONGLONG *before,
+    ULONGLONG *after
+    )
+{
+    int result;
+
+    ZeroMemory(probe, sizeof(*probe));
+    probe->Test = test;
+    probe->Count = count;
+    *before = __rdtsc();
+    result = ExtEscape(dc, VIOGPU_ESCAPE_PROBE, sizeof(*probe), (LPCSTR)probe, sizeof(*probe), (LPSTR)probe);
+    *after = __rdtsc();
+    return result > 0;
+}
+
+#define IOCTL_STAGES 7
+
+/*
+ * Time count escapes that reach the miniport and split each one into
+ * stages by the time stamp counter readings along the way, at the default
+ * clock tick and at 1 ms. Then time single operations inside HwStartIO,
+ * each repeated in a loop: what an IRQL change, an interrupt sync, the
+ * performance counter and an exit to QEMU cost in this VM.
+ */
+static int
+IoctlTiming(
+    DWORD count
+    )
+{
+    static const char *const stages[IOCTL_STAGES] = {
+        "user mode to DrvEscape",
+        "DrvEscape to EngDeviceIoControl",
+        "EngDeviceIoControl to HwStartIO",
+        "in HwStartIO",
+        "HwStartIO back to the display driver",
+        "display driver back to user mode",
+        "whole call",
+    };
+    static const struct {
+        ULONG Test;
+        ULONG Count;
+        const char *Name;
+    } ops[] = {
+        { VIOGPU_PROBE_NONE, 1, "nothing (one loop pass)" },
+        { VIOGPU_PROBE_TSC, 10000, "rdtsc" },
+        { VIOGPU_PROBE_IRQL, 10000, "VideoPortGetCurrentIrql" },
+        { VIOGPU_PROBE_SPINLOCK, 2000, "spin lock take and drop" },
+        { VIOGPU_PROBE_SYNC, 1000, "VideoPortSynchronizeExecution" },
+        { VIOGPU_PROBE_QPC, 1000, "VideoPortQueryPerformanceCounter" },
+        { VIOGPU_PROBE_MMIO, 1000, "MMIO read (virtio status)" },
+        { VIOGPU_PROBE_PORT, 1000, "port read (VGA 0x3CC)" },
+    };
+    const DWORD opCalls = 20;
+    HDC dc = GetDC(NULL);
+    ULONG escape = VIOGPU_ESCAPE_PROBE;
+    VIOGPU_PROBE probe;
+    LARGE_INTEGER frequency;
+    LARGE_INTEGER q0;
+    LARGE_INTEGER q1;
+    ULONGLONG t0;
+    ULONGLONG t1;
+    double perUs;
+    double *values[IOCTL_STAGES];
+    double *opValues;
+    int tick;
+    int stage;
+    int op;
+    DWORD i;
+
+    if (ExtEscape(dc, QUERYESCSUPPORT, sizeof(escape), (LPCSTR)&escape, 0, NULL) <= 0) {
+        Report("ioctl: the driver does not support the probe escape\n");
+        ReleaseDC(NULL, dc);
+        return 1;
+    }
+    QueryPerformanceFrequency(&frequency);
+    QueryPerformanceCounter(&q0);
+    t0 = __rdtsc();
+    Sleep(1000);
+    QueryPerformanceCounter(&q1);
+    t1 = __rdtsc();
+    perUs = (double)(t1 - t0) / ((double)(q1.QuadPart - q0.QuadPart) * 1e6 / (double)frequency.QuadPart);
+
+    for (stage = 0; stage < IOCTL_STAGES; stage++) {
+        values[stage] = malloc(count * sizeof(double));
+    }
+    opValues = malloc(opCalls * sizeof(double));
+    if (opValues == NULL || values[IOCTL_STAGES - 1] == NULL) {
+        Report("ioctl: out of memory\n");
+        return 1;
+    }
+
+    ProbeCall(dc, VIOGPU_PROBE_NONE, 0, &probe, &t0, &t1);
+    Report("ioctl: %lu calls, TSC %.1f ticks a microsecond, HwStartIO at IRQL %lu\n",
+           count, perUs, probe.Irql);
+
+    for (tick = 0; tick < 2; tick++) {
+        if (tick) {
+            timeBeginPeriod(1);
+        }
+        Sleep(300);
+        Report("%s tick, microseconds       %9s %9s %9s %9s\n", tick ? "1 ms   " : "default",
+               "min", "median", "p90", "mean");
+        for (i = 0; i < count; i++) {
+            if (!ProbeCall(dc, VIOGPU_PROBE_NONE, 0, &probe, &t0, &t1)) {
+                Report("ioctl: the probe escape failed\n");
+                return 1;
+            }
+            values[0][i] = (double)(LONGLONG)(probe.Escape - t0) / perUs;
+            values[1][i] = (double)(LONGLONG)(probe.Call - probe.Escape) / perUs;
+            values[2][i] = (double)(LONGLONG)(probe.Enter - probe.Call) / perUs;
+            values[3][i] = (double)(LONGLONG)(probe.Leave - probe.Enter) / perUs;
+            values[4][i] = (double)(LONGLONG)(probe.Return - probe.Leave) / perUs;
+            values[5][i] = (double)(LONGLONG)(t1 - probe.Return) / perUs;
+            values[6][i] = (double)(LONGLONG)(t1 - t0) / perUs;
+        }
+        for (stage = 0; stage < IOCTL_STAGES; stage++) {
+            ReportSpread(stages[stage], values[stage], count);
+        }
+        if (tick) {
+            timeEndPeriod(1);
+        }
+    }
+
+    Report("in HwStartIO, microseconds each       %9s %9s %9s %9s\n", "min", "median", "p90", "mean");
+    for (op = 0; op < sizeof(ops) / sizeof(ops[0]); op++) {
+        char name[64];
+
+        for (i = 0; i < opCalls; i++) {
+            ProbeCall(dc, ops[op].Test, ops[op].Count, &probe, &t0, &t1);
+            opValues[i] = (double)(LONGLONG)(probe.Leave - probe.Enter) / perUs / (double)ops[op].Count;
+        }
+        _snprintf(name, sizeof(name) - 1, "%s x%lu", ops[op].Name, ops[op].Count);
+        name[sizeof(name) - 1] = '\0';
+        ReportSpread(name, opValues, opCalls);
+    }
+
+    for (stage = 0; stage < IOCTL_STAGES; stage++) {
+        free(values[stage]);
+    }
+    free(opValues);
+    ReleaseDC(NULL, dc);
+    Report("ioctl: done\n");
     return 0;
 }
 
@@ -3303,6 +3493,7 @@ main(
     BOOL callsMode = argc > 1 && lstrcmpiA(argv[1], "calls") == 0;
     BOOL stressMode = argc > 1 && lstrcmpiA(argv[1], "stress") == 0;
     BOOL pointerMode = argc > 1 && lstrcmpiA(argv[1], "pointer") == 0;
+    BOOL ioctlMode = argc > 1 && lstrcmpiA(argv[1], "ioctl") == 0;
     DWORD started;
     int cycle;
     LPDIRECTDRAW7 dd = NULL;
@@ -3319,6 +3510,15 @@ main(
         int result = Calls(argc > 2 && atoi(argv[2]) > 0 ? (DWORD)atoi(argv[2]) : 20000);
 
         Sleep(60000);
+        if (g_log != NULL) {
+            fclose(g_log);
+        }
+        return result;
+    }
+
+    if (ioctlMode) {
+        int result = IoctlTiming(argc > 2 && atoi(argv[2]) > 0 ? (DWORD)atoi(argv[2]) : 2000);
+
         if (g_log != NULL) {
             fclose(g_log);
         }

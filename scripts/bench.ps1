@@ -13,6 +13,7 @@
 
         .\scripts\bench.ps1                       # all three, 1024x768, 5 s x 3 passes
         .\scripts\bench.ps1 -Vga virtio,qxl -Seconds 3 -Passes 1
+        .\scripts\bench.ps1 -QemuArgs '-machine kernel-irqchip=on'   # APIC in Hyper-V
 
     Output goes to vm\bench\<time>\: <vga>.serial (gfxbench's lines),
     <vga>.vnc.csv (markers the host saw), results.csv (every pass) and
@@ -38,7 +39,9 @@ param(
     [int]$Passes = 3,
     [string]$Disk,
     [int]$BootSeconds = 75,
-    [string]$OutDir
+    [string]$OutDir,
+    # More QEMU arguments for every boot, such as '-machine kernel-irqchip=on'.
+    [string]$QemuArgs = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -122,7 +125,7 @@ foreach ($device in $Vga) {
     $serial = Join-Path $OutDir "$device.serial"
     $vnc = Join-Path $OutDir "$device.vnc.csv"
     Write-Host "== $($names[$device]): booting"
-    Start-TestVm -Vga $device -Disk $Disk -Config fre -SerialFile $serial -VncDisplay $vncDisplay | Write-Host
+    Start-TestVm -Vga $device -Disk $Disk -Config fre -SerialFile $serial -VncDisplay $vncDisplay -ExtraArgs $QemuArgs | Write-Host
 
     # The VNC reader runs in its own process so it keeps up while this one waits.
     $reader = Start-Process powershell.exe -PassThru -WindowStyle Hidden -ArgumentList @(
@@ -159,7 +162,7 @@ $all | Export-Csv (Join-Path $OutDir 'results.csv') -NoTypeInformation
 
 # Medians across passes, one row per workload, one column pair per device.
 $workloads = @($all | Select-Object -ExpandProperty Workload -Unique)
-$md = @("# gfxbench, $(Get-Date -Format 'yyyy-MM-dd HH:mm')", '')
+$md = @("# gfxbench, $(Get-Date -Format 'yyyy-MM-dd HH:mm')$(if ($QemuArgs) { ", QEMU $QemuArgs" })", '')
 foreach ($info in $infos) {
     $md += "- **$($names[$info.Vga])**: driver ``$($info.Driver)``, $($info.Mode), DirectDraw: $($info.DDraw)"
 }

@@ -18,6 +18,7 @@ On the physical host:
   - **No IOCTL per call.** Each call's `EngDeviceIoControl` to the miniport cost about 190 µs. The display driver now leaves its rectangle in shared memory while a batch is pending. The repaint now takes 3–6 ms in the guest and reaches the window in 22–27 ms under SDL and 26–30 ms under GTK, ahead of QXL and std VGA, with single changes unchanged ([details](#the-per-call-ioctl-and-the-shared-slots)).
 - **Throughput: this driver now leads every workload**, at 6–140× QXL and 28–280× std VGA. The shared slots made the small-call workloads (text, fill, lines) 50–100× faster than before ([table](#throughput-frames-per-second-in-the-guest-operations-per-second-in-brackets-where-a-frame-is-several-calls)).
 - **std VGA and QXL are slow whenever they draw much into video memory**: a full-screen update takes std VGA 120 ms in the guest. Under WHPX on bare metal the guest's video memory behaves as if uncached; this driver never draws into video memory and is unaffected. See [below](#std-vga-and-qxl-under-whpx-on-bare-metal).
+- **QEMU's interrupt controller setting matters for this driver.** On a Windows 10 host QEMU emulates the guest's local APIC itself, and every IOCTL then costs five exits to it (176 µs). With `-machine kernel-irqchip=on`, Hyper-V emulates the APIC instead. The IOCTL then takes 28 µs, this driver's drawing time in the guest drops to a fifth, and changes reach an SDL window 1.5–6 ms sooner, at about 30% of small-call GDI throughput ([details](#where-the-ioctls-time-goes)).
 - **DirectDraw:** only this driver accelerates it. QXL's XP driver reports no DirectDraw hardware at all (everything runs in DirectDraw's software emulation), and locking the primary surface fails on both QXL and std VGA.
 
 ## What was compared
@@ -133,7 +134,7 @@ That remaining guest time turned out to be the display driver's call into the mi
 | 1×1 `PatBlt` on the screen, flush by IOCTL | 193 | 214 |
 | 1×1 `PatBlt` on the screen, flush into a shared slot | 1.0 | 1.3 |
 
-- **GDI and the display driver cost about a microsecond a call; the IOCTL costs about 190.** It is the same with nothing to flush, so the time is in the path from `EngDeviceIoControl` through videoprt to the miniport and back, not in the flush. Where in that path is not measured; a guess is the IRQL changes along the way, each of which may exit to the hypervisor under WHPX.
+- **GDI and the display driver cost about a microsecond a call; the IOCTL costs about 190.** It is the same with nothing to flush, so the time is in the path from `EngDeviceIoControl` through videoprt to the miniport and back, not in the flush. [Where the IOCTL's time goes](#where-the-ioctls-time-goes) below finds it is the IRP's completion: an APC that XP's APIC HAL requests with a self-IPI, which costs five exits to QEMU's user-space APIC.
 - At 110 calls a repaint that is at least 21 ms of what the hold-off tables above counted as drawing. Skipping it saved more than that (51 ms of guest time under SDL, 29 under GTK, below), probably because an IOCTL also waits whenever QEMU's main thread is busy presenting an earlier batch; not measured.
 
 So the display driver now skips the IOCTL while the miniport is busy anyway: once a batch is in flight or the hold-off is running, it leaves its rectangle in one of four slots in shared memory, and the miniport collects them when it next submits (DESIGN.md section 8, step 7). The first change after idle still goes by IOCTL, so it reaches the host at once. `gfxbench latency` and `latency.ps1 -Shared 0,1` turn the slots off and on. Medians in milliseconds; where two figures are given they are two runs of the same setting (the first slots-off SDL run lost the window and is left out):
@@ -154,6 +155,85 @@ So the display driver now skips the IOCTL while the miniport is busy anyway: onc
 - **The animation figures vary from run to run with the slots on or off** (median latency 7.7–27 ms, 43–60 frames a second shown). Every frame sends two batches in both settings, so the slots do nothing there; the spread is the phase between the guest's 60 Hz pacing, the host's refresh and the screen reads.
 
 Raw results: `vm\bench\shared\`, `vm\bench\shared-sdl2\` and `vm\bench\shared-gtk2\`. The driver before this change is kept as `vm\xp-bench-burst.qcow2`.
+
+### Where the IOCTL's time goes
+
+`ddtest ioctl` reads the time stamp counter at each step of an escape that reaches the miniport: in ddtest, in `DrvEscape`, at `HwStartIO`'s entry and exit, and after `EngDeviceIoControl` returns. It then times single operations in a loop inside `HwStartIO`. The guest runs XP's ACPI uniprocessor APIC HAL (`acpiapic_up`, halaacpi). Two settings were measured; times are medians in microseconds, from 2,000 calls:
+
+- **QEMU's default.** On a Windows 10 host with machine `pc`, QEMU 11.1 keeps the local APIC in QEMU (`apic` in `info qom-tree`), and its kvmvapic option ROM patches the HAL's TPR accesses.
+- **`-machine kernel-irqchip=on`.** Hyper-V emulates the APIC instead (`whpx-apic`).
+
+| Step | Default | Hyper-V APIC |
+|---|---:|---:|
+| User mode to `DrvEscape` | 2.3 | 2.7 |
+| `EngDeviceIoControl` to `HwStartIO` | 1.1 | 2.7 |
+| In `HwStartIO` | 0.2 | 0.3 |
+| **`HwStartIO` back to the display driver** | **170** | **21** |
+| Display driver back to user mode | 1.9 | 1.6 |
+| Whole call | 176 | 28 |
+| *Single operations, each:* | | |
+| `VideoPortGetCurrentIrql` (a TPR read in this HAL) | 0.00 | 0.28 |
+| Spin lock taken and dropped (TPR writes) | 0.05 | 1.1 |
+| `VideoPortQueryPerformanceCounter` (ACPI PM timer port) | 12.3 | 12.5 |
+| MMIO read of a virtio register | 16.5 | 17.0 |
+| Port read (VGA 0x3CC) | 12.3 | 12.0 |
+
+The 1 ms tick changed nothing. `-trace memory_region_ops_*` over 20,000 calls shows the same five exits to QEMU for every call in the default setting, and none in the second:
+
+1. An ICR read.
+2. An ICR write of `0x4003D`: a self-IPI at vector 0x3D, the HAL's APC vector.
+3. Another ICR read.
+4. A write to kvmvapic's port 0x7E, the ROM's report that the IRQL fell below a pending interrupt.
+5. An EOI write.
+
+That is the IRP's completion. `EngDeviceIoControl` sends a threaded IRP, and `IoCompleteRequest` finishes it in a special kernel APC on the calling thread, which this HAL requests by sending an interrupt to its own processor.
+
+- **The IRQL changes are not the cost.** kvmvapic's patching works under WHPX, so TPR accesses cost almost nothing in the default setting. They cost 0.3–1 µs with Hyper-V's APIC, which appears to intercept them rather than shadow the TPR in hardware.
+- **An exit to QEMU costs 12–17 µs here.** In the default setting the five APIC exits and the interrupt they deliver take about 170 µs, so the APIC exits cost more than a plain register read.
+- **`-machine kernel-irqchip=on` cuts the IOCTL from 176 to 28 µs** and a pointer move by IOCTL in proportion. QEMU's WHPX documentation says the Hyper-V interrupt controller is off by default on Windows 10 hosts. It booted, installed the driver and ran these tests in three boots here. QEMU warned once per boot, "Ignoring request for interrupt vector 0", which is probably the PIC's interrupts that the Hyper-V APIC cannot take. The benchmarks with it are in [the next section](#with-the-apic-in-hyper-v-kernel-irqchipon).
+- **KVM should not show this** (not measured). KVM's APIC is in the kernel, so none of these accesses goes to QEMU.
+  - On Intel, FlexPriority or APICv handles TPR accesses without an exit. APIC-register virtualization serves the ICR reads, and virtual-interrupt delivery handles the EOI. That leaves one APIC-write exit for the ICR write, handled in the kernel.
+  - On AMD without AVIC, kvmvapic patches the TPR accesses. The ICR and EOI exits are handled in the kernel at a few microseconds each.
+
+Raw results: `vm\bench\ioctl-probe\` (`ddtest ioctl` output and the device-access traces).
+
+### With the APIC in Hyper-V (`kernel-irqchip=on`)
+
+Every device was run again with QEMU's default APIC and with `-machine kernel-irqchip=on` (`latency.ps1` and `bench.ps1 -QemuArgs`). This driver is the current build, including the pointer moves without the IOCTL. Latency in milliseconds, median / 90th percentile, with the guest's own drawing time in brackets:
+
+| Trial | SDL, default | SDL, Hyper-V APIC | GTK, default | GTK, Hyper-V APIC |
+|---|---|---|---|---|
+| key | 15.9 / 21 (3.1) | **14.4** / 20 (**0.3**) | 31.3 / 46 (1.5) | 30.1 / 39 (0.1) |
+| repaint | 24.3 / 34 (4.0) | **18.0** / 25 (**2.2**) | 38.8 / 56 (2.8) | 36.4 / 50 (1.6) |
+| scroll | 20.5 / 25 (4.9) | **17.9** / 23 (**0.6**) | 30.2 / 46 (4.1) | 34.1 / 46 (0.5) |
+| full | 20.6 / 25 (6.0) | **19.1** / 23 (**1.1**) | 36.7 / 51 (6.2) | 36.2 / 49 (1.0) |
+| anim, median latency (per-frame guest time) | 12.6 (3.1) | 15.0 (0.3) | 23.3 (1.0) | 19.8 (0.2) |
+| anim, frames shown per second | 59.7 | 60.3 | 51.9 | 50.1 |
+
+Throughput of this driver in frames per second in the guest, medians of three passes. QXL and std VGA are left out because they changed by less than 10% on every workload:
+
+| Workload | Default | Hyper-V APIC | Change |
+|---|---:|---:|---:|
+| text | 7,771 | 5,459 | −30% |
+| fill | 10,164 | 7,798 | −23% |
+| lines | 7,645 | 5,119 | −33% |
+| scroll | 6,070 | 5,987 | −1% |
+| blit | 13,620 | 12,909 | −5% |
+| fullscreen | 3,317 | 3,237 | −2% |
+| readback | 21,723 | 20,375 | −6% |
+| DirectDraw blit | 14,310 | 12,938 | −10% |
+| DirectDraw stretch | 5,520 | 5,356 | −3% |
+| DirectDraw primary lock | 2,263 | 2,290 | +1% |
+
+- **The guest's drawing time drops to a fifth or less**: 0.3 ms instead of 3.1 for a keystroke under SDL, 1.1 instead of 6.0 for a full-screen redraw. This was the open question from the latency run, why a keystroke took this driver 3–4 ms in the guest against 0.2–0.3 for QXL and std VGA. It was not the drawing: it was the exits to QEMU's APIC. Not measured, but a likely reason they cost milliseconds and not microseconds: QEMU's user-space APIC needs QEMU's global lock, which the main thread holds while it presents a frame, so every interrupt the guest takes during a present waits for it.
+- **The SDL window shows changes 1.5–6 ms sooner**, the repaint most (24.3 to 18.0 ms). The animation's median went from 12.6 to 15.0 ms at the same 60 frames a second. That is within the frame phase seen between runs before.
+- **Under GTK the gain is lost in the noise.** Both GTK runs here were 5–13 ms slower than the [main run](#latency-milliseconds-median--90th-percentile-40-trials-each), whatever the APIC.
+- **Small GDI calls lose about 30% of their throughput.** IRQL changes become Hyper-V intercepts (about 1 µs a spin lock, from 0.05), and each text, fill or line call pays a few of them in GDI and win32k. The large workloads barely change. This driver still leads every workload by the same wide margin.
+- **QXL and std VGA**: within run-to-run variation of the [main run](#latency-milliseconds-median--90th-percentile-40-trials-each), apart from std VGA's GTK key and repaint (27.4 and 48.6 ms, against 19.4 and 35.8). Those trials are slower for every device in this session's GTK runs. Their guest times did not change, so their drawing does not wait on these APIC exits the way this driver's does.
+
+For a local window, `-machine kernel-irqchip=on` is the better setting for this driver on a Windows host: everything a user sees gets faster, at the cost of GDI throughput the screen cannot show anyway. It has not been tested beyond these boots (hibernation, long sessions, other guests). The first attempt at this driver's SDL runs in both settings found no marker in the window. Captures of the window during the same workload showed it 1:1 and readable, and a second attempt worked in both settings, so the cause was probably something on the host's screen.
+
+Raw results: `vm\bench\irqchip-throughput-default\`, `vm\bench\irqchip-throughput-on\`, `vm\bench\irqchip-latency-default\` (GTK), `vm\bench\irqchip-latency-default-sdl\`, `vm\bench\irqchip-latency-on\` (GTK, QXL and std VGA) and `vm\bench\irqchip-latency-on-sdl\`. The bench disk before the driver update is kept as `vm\xp-bench-shared.qcow2`.
 
 ### Throughput (frames per second in the guest; operations per second in brackets where a frame is several calls)
 
@@ -264,6 +344,7 @@ Everything below is in the repository except the guest disk, the XP ISO and the 
 
    About 3½ minutes per combination. QEMU's window is made topmost at (40, 40). The desktop must stay unlocked and visible for the whole run, because the probe reads the screen. Output: `vm\bench\latency-<time>\summary.md`, plus one CSV of raw events per run.
 4. **Throughput:** `.\scripts\bench.ps1` (headless, about 5 minutes per device).
+5. **Other QEMU settings:** both scripts take `-QemuArgs`, which is added to every boot. For example, `-QemuArgs '-machine kernel-irqchip=on'` puts the APIC in Hyper-V.
 
 On a real machine, check before trusting small differences:
 
@@ -273,8 +354,10 @@ On a real machine, check before trusting small differences:
 
 ### Next steps
 
-1. ~~Find where this driver's per-call GDI cost goes in the latency run.~~ Done: it was the flush round trips, each stalling the guest while QEMU presents (see [above](#the-flush-hold-off-and-the-repaint)). The rest of the gap was the IOCTL per call, now skipped while a batch is pending (see [the shared slots](#the-per-call-ioctl-and-the-shared-slots)). Still open: where the IOCTL's 190 µs goes (videoprt, IRQL changes or the hypervisor), how much of each batch's 1.25 ms is SDL's present and how much the round trip itself, and the repaint on the VMware host (about 5 ms a call there, not measured since).
-2. ~~Run the full three-device latency comparison again with the current driver.~~ Done ([above](#latency-milliseconds-median--90th-percentile-40-trials-each)). Still open from it: a keystroke takes 3.9 ms in the guest under SDL and 1.5 under GTK, against 0.2–0.3 for QXL and std VGA, for one `TextOut` and its two flushes.
+1. ~~Find where this driver's per-call GDI cost goes in the latency run.~~ Done: it was the flush round trips, each stalling the guest while QEMU presents (see [above](#the-flush-hold-off-and-the-repaint)). The rest of the gap was the IOCTL per call, now skipped while a batch is pending (see [the shared slots](#the-per-call-ioctl-and-the-shared-slots)). The IOCTL's 190 µs is now [explained](#where-the-ioctls-time-goes): the IRP's completion APC, five exits to QEMU's APIC. Still open: how much of each batch's 1.25 ms is SDL's present and how much the round trip itself, and the repaint on the VMware host (about 5 ms a call there, not measured since).
+2. ~~Run the full three-device latency comparison again with the current driver.~~ Done ([above](#latency-milliseconds-median--90th-percentile-40-trials-each)). ~~Still open from it: a keystroke takes 3.9 ms in the guest under SDL and 1.5 under GTK, against 0.2–0.3 for QXL and std VGA, for one `TextOut` and its two flushes.~~ That was the exits to QEMU's APIC: 0.3 ms with `kernel-irqchip=on` ([details](#with-the-apic-in-hyper-v-kernel-irqchipon)).
 3. Find what QEMU's GTK window adds for virtio-gpu: 7–11 ms on every single change against SDL. std VGA and QXL show no such gap.
 4. Confirm the uncached-video-memory explanation for std VGA and QXL from inside the guest (time the same copy into video memory mapped cached and uncached), or measure them under KVM.
 5. For a finer view than screen reads give, timestamp in QEMU's own display code (its `-trace` events for the UI) instead of reading the screen.
+6. Decide whether to recommend `-machine kernel-irqchip=on` for this driver in the README. First test it further: hibernation and resume, a long session, `-M q35,pic=off` (which QEMU's documentation suggests), and what the "interrupt vector 0" warning drops.
+7. Measure the IOCTL under KVM, where the APIC exits should be handled in the kernel or not happen at all.

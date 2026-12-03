@@ -2523,6 +2523,64 @@ ViogpuGetVideoChildDescriptor(
 }
 
 static BOOLEAN
+ViogpuProbeSync(
+    PVOID Context
+    )
+{
+    UNREFERENCED_PARAMETER(Context);
+    return TRUE;
+}
+
+/*
+ * IOCTL_VIOGPU_PROBE: run Count iterations of one operation and stamp the
+ * time stamp counter when done, for ddtest ioctl.
+ */
+static VOID
+ViogpuProbe(
+    PVIOGPU_DEVICE_EXTENSION Ext,
+    VIOGPU_PROBE *Probe,
+    ULONGLONG Enter
+    )
+{
+    ULONG count = Probe->Count > VIOGPU_PROBE_MAX_COUNT ? VIOGPU_PROBE_MAX_COUNT : Probe->Count;
+    volatile ULONG sink = 0;
+    UCHAR irql;
+    ULONG i;
+
+    Probe->Enter = Enter;
+    Probe->Irql = VideoPortGetCurrentIrql();
+    for (i = 0; i < count; i++) {
+        switch (Probe->Test) {
+        case VIOGPU_PROBE_TSC:
+            sink += (ULONG)__rdtsc();
+            break;
+        case VIOGPU_PROBE_IRQL:
+            sink += VideoPortGetCurrentIrql();
+            break;
+        case VIOGPU_PROBE_SPINLOCK:
+            VideoPortAcquireSpinLock(Ext, Ext->Lock, &irql);
+            VideoPortReleaseSpinLock(Ext, Ext->Lock, irql);
+            break;
+        case VIOGPU_PROBE_SYNC:
+            VideoPortSynchronizeExecution(Ext, VpHighPriority, ViogpuProbeSync, NULL);
+            break;
+        case VIOGPU_PROBE_QPC:
+            sink += (ULONG)VideoPortQueryPerformanceCounter(Ext, NULL);
+            break;
+        case VIOGPU_PROBE_MMIO:
+            sink += CommonRead8(Ext, VIRTIO_COMMON_STATUS);
+            break;
+        case VIOGPU_PROBE_PORT:
+            sink += VideoPortReadPortUchar((PUCHAR)0x3CC);
+            break;
+        default:
+            break;
+        }
+    }
+    Probe->Leave = __rdtsc();
+}
+
+static BOOLEAN
 ViogpuStartIO(
     PVOID HwDeviceExtension,
     PVIDEO_REQUEST_PACKET RequestPacket
@@ -2758,6 +2816,22 @@ ViogpuStartIO(
         ViogpuMoveCursor(ext, RequestPacket->InputBuffer);
         status = NO_ERROR;
         break;
+
+    case IOCTL_VIOGPU_PROBE: {
+        ULONGLONG enter = __rdtsc();
+        VIOGPU_PROBE *probe = RequestPacket->InputBuffer;
+
+        if (RequestPacket->InputBufferLength < sizeof(*probe) ||
+            RequestPacket->OutputBufferLength < sizeof(*probe)) {
+            status = ERROR_INSUFFICIENT_BUFFER;
+            break;
+        }
+        /* Buffered: the input is also the output. */
+        ViogpuProbe(ext, probe, enter);
+        information = sizeof(*probe);
+        status = NO_ERROR;
+        break;
+    }
 
     case IOCTL_VIDEO_GET_CHILD_STATE: {
         PULONG out = RequestPacket->OutputBuffer;

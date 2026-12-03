@@ -266,4 +266,41 @@ typedef struct _VIOGPU_SIMD_STATE {
     ULONG Tcg;          /* running under QEMU's TCG, where the SSE2 routines start off */
 } VIOGPU_SIMD_STATE;
 
+/*
+ * IOCTL timing probe, for measurements: where an escape that reaches the
+ * miniport spends its time, and what single operations cost inside the
+ * miniport. ExtEscape with VIOGPU_ESCAPE_PROBE and a VIOGPU_PROBE in and out;
+ * the display driver passes it on as IOCTL_VIOGPU_PROBE. Each side reads the
+ * time stamp counter as the call passes, and the miniport runs Count
+ * iterations of Test between its two readings.
+ */
+#define IOCTL_VIOGPU_PROBE              VIOGPU_CTL_CODE(9)
+#define VIOGPU_ESCAPE_PROBE                 0x00011006
+
+#define VIOGPU_PROBE_NONE       0
+#define VIOGPU_PROBE_TSC        1   /* read the time stamp counter */
+#define VIOGPU_PROBE_IRQL       2   /* VideoPortGetCurrentIrql, which the APIC HALs read from the TPR */
+#define VIOGPU_PROBE_SPINLOCK   3   /* take and drop a spin lock: to DISPATCH_LEVEL and back */
+#define VIOGPU_PROBE_SYNC       4   /* VideoPortSynchronizeExecution with the interrupt */
+#define VIOGPU_PROBE_QPC        5   /* VideoPortQueryPerformanceCounter */
+#define VIOGPU_PROBE_MMIO       6   /* read the virtio device status register */
+#define VIOGPU_PROBE_PORT       7   /* read VGA port 0x3CC */
+#define VIOGPU_PROBE_TESTS      8
+#define VIOGPU_PROBE_MAX_COUNT  100000
+
+typedef struct _VIOGPU_PROBE {
+    ULONG Test;             /* VIOGPU_PROBE_* */
+    ULONG Count;            /* iterations of Test */
+    ULONG Irql;             /* out: the IRQL HwStartIO runs at */
+    ULONG Reserved;
+    ULONGLONG Escape;       /* out: DrvEscape entered */
+    ULONGLONG Call;         /* out: EngDeviceIoControl called */
+    ULONGLONG Enter;        /* out: HwStartIO entered */
+    ULONGLONG Leave;        /* out: HwStartIO returning */
+    ULONGLONG Return;       /* out: EngDeviceIoControl returned */
+} VIOGPU_PROBE;
+
+unsigned __int64 __rdtsc(void);
+#pragma intrinsic(__rdtsc)
+
 #endif /* VIOGPU_IOCTL_H */

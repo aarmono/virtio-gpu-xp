@@ -14,6 +14,7 @@
         .\scripts\latency.ps1 -Vga virtio -Ui sdl -Trials 20
         .\scripts\latency.ps1 -Vga virtio -Ui sdl -HoldOff 0,1,8,16 -BurstMax 0
         .\scripts\latency.ps1 -Vga virtio -Ui sdl -BurstMax 1,8,16
+        .\scripts\latency.ps1 -QemuArgs '-machine kernel-irqchip=on'   # APIC in Hyper-V
 
     -HoldOff and -BurstMax run this driver once per combination, with the
     miniport's flush hold-off (the first window after idle) and the most it
@@ -44,7 +45,9 @@ param(
     [ValidateRange(0, 1)][int[]]$Shared,
     [string]$Disk,
     [int]$BootSeconds = 75,
-    [string]$OutDir
+    [string]$OutDir,
+    # More QEMU arguments for every boot, such as '-machine kernel-irqchip=on'.
+    [string]$QemuArgs = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -146,7 +149,7 @@ foreach ($device in $Vga) {
             # the others, or the marker is scaled and cannot be read.
             $options = if ($display -eq 'gtk') { 'zoom-to-fit=off' } else { '' }
             $started = Start-TestVm -Vga $device -Disk $Disk -Config fre -Display $display -DisplayOptions $options `
-                -ExtraArgs "-serial tcp:127.0.0.1:$serialPort,server=on,wait=off"
+                -ExtraArgs "-serial tcp:127.0.0.1:$serialPort,server=on,wait=off $QemuArgs"
             Write-Host "   $started"
             $qemuPid = (Get-TestQemuProcess | Select-Object -First 1).Id
             $timeout = $BootSeconds + 120 + $Trials * 2
@@ -176,7 +179,7 @@ foreach ($device in $Vga) {
 
 $results | Export-Csv (Join-Path $OutDir 'results.csv') -NoTypeInformation
 $fmt = { param($v) if ($null -eq $v) { 'n/a' } else { '{0:N1}' -f $v } }
-$md = @("# Display latency in a local QEMU window, $(Get-Date -Format 'yyyy-MM-dd HH:mm')", '',
+$md = @("# Display latency in a local QEMU window, $(Get-Date -Format 'yyyy-MM-dd HH:mm')$(if ($QemuArgs) { ", QEMU $QemuArgs" })", '',
         'Milliseconds from the guest starting a change to it showing in the window. Guest = time the guest spent drawing it.',
         'Hold-off (first window / burst cap, ms), batches and rects: this driver only; batches and rectangles sent to the host per trial (anim: per frame).', '',
         '| device | ui | hold-off | trial | shown | median | p90 | max | guest | batches | rects | anim fps | anim gap p90 / max |',

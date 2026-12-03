@@ -387,7 +387,30 @@ DrvEscape(
 #endif
                 *(ULONG *)pvIn == VIOGPU_ESCAPE_FLUSH_CONTROL ||
                 *(ULONG *)pvIn == VIOGPU_ESCAPE_SIMD_CONTROL ||
+                *(ULONG *)pvIn == VIOGPU_ESCAPE_PROBE ||
                 *(ULONG *)pvIn == VIOGPU_ESCAPE_GET_VIDEO_MEMORY);
+
+    /* Timing only (ddtest ioctl): stamp the time stamp counter around the IOCTL. */
+    case VIOGPU_ESCAPE_PROBE: {
+        ULONGLONG escape = __rdtsc();
+        ULONGLONG call;
+        VIOGPU_PROBE probe;
+
+        if (cjIn < sizeof(probe) || pvIn == NULL || cjOut < sizeof(probe) || pvOut == NULL) {
+            return 0;
+        }
+        memcpy(&probe, pvIn, sizeof(probe));
+        call = __rdtsc();
+        if (EngDeviceIoControl(ppdev->hDriver, IOCTL_VIOGPU_PROBE, &probe, sizeof(probe),
+                               &probe, sizeof(probe), &cjReturned) != 0) {
+            return 0;
+        }
+        probe.Return = __rdtsc();
+        probe.Escape = escape;
+        probe.Call = call;
+        memcpy(pvOut, &probe, sizeof(probe));
+        return 1;
+    }
 
 #if DBG
     /* Testing only: point the host at another region of video memory (12.4). */
