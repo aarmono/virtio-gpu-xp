@@ -20,6 +20,10 @@
 
     "qemu-img snapshot -a clean-install vm\xp.qcow2" rolls the guest back to
     the state right after XP setup.
+
+    The guest runs on qemu-system-x86_64 with WHPX (hardware virtualization)
+    by default. That needs the Windows "HypervisorPlatform" feature; pass
+    -Accel tcg for pure emulation where it is missing.
 #>
 param(
     [Parameter(Mandatory, Position = 0)]
@@ -32,6 +36,8 @@ param(
     [ValidateSet('chk', 'fre')]
     [string]$Config = 'chk',
     [switch]$KernelDebug,
+    [ValidateSet('whpx', 'tcg')]
+    [string]$Accel = 'whpx',
 
     [string]$QemuDir = 'C:\Program Files\qemu',
     [string]$WdkRoot = 'D:\WinDDK\7600.16385.1',
@@ -52,8 +58,10 @@ function Get-QemuTool([string]$name) {
 }
 
 function Get-BaseArgs {
+    # Only the x86_64 build has WHPX. Its default qemu64 CPU advertises AMD
+    # SVM, which an Intel host cannot provide under WHPX, so turn that off.
     @(
-        '-machine', 'pc', '-accel', 'tcg', '-m', $MemoryMB,
+        '-machine', 'pc', '-accel', $Accel, '-cpu', 'qemu64,-svm', '-m', $MemoryMB,
         '-drive', "file=$disk,if=ide,index=0,media=disk",
         '-usb', '-device', 'usb-tablet',
         '-nic', 'user,model=rtl8139',
@@ -72,7 +80,7 @@ switch ($Mode) {
         if (-not $Iso -or -not (Test-Path $Iso)) { throw 'Pass -Iso <path to the XP SP3 install ISO>.' }
         if (-not (Test-Path $disk)) { throw "Run 'create' first." }
         $qemuArgs = (Get-BaseArgs) + @('-vga', 'std', '-cdrom', $Iso, '-boot', 'd')
-        & (Get-QemuTool 'qemu-system-i386.exe') @qemuArgs
+        & (Get-QemuTool 'qemu-system-x86_64.exe') @qemuArgs
     }
 
     'run' {
@@ -113,7 +121,7 @@ switch ($Mode) {
                        '-device', 'usb-storage,drive=share')
 
         if ($Iso) { $qemuArgs += @('-cdrom', $Iso) }
-        & (Get-QemuTool 'qemu-system-i386.exe') @qemuArgs
+        & (Get-QemuTool 'qemu-system-x86_64.exe') @qemuArgs
     }
 
     'debug' {

@@ -29,7 +29,9 @@
 
     Limits worth knowing:
       - Screenshots do not include the hardware cursor.
-      - Timings assume pure emulation (TCG) and are generous, not exact.
+      - QEMU runs with WHPX (hardware virtualization) unless Start-TestVm
+        gets -Accel tcg. Timings were tuned for TCG, so under WHPX they are
+        generous, not exact.
       - Send-Text knows US-layout keys for the characters listed in its map.
 #>
 
@@ -38,6 +40,13 @@ $script:TestDir = Join-Path $script:TestRoot 'vm\test'
 $script:TestQemuDir = 'C:\Program Files\qemu'
 $script:TestMonitorPort = 45454
 $script:TestQmpPort = 45455
+# Only the x86_64 build of QEMU has WHPX; the i386 name is matched too so an
+# older guest started by a previous version of this file is still found.
+$script:TestQemuNames = 'qemu-system-x86_64', 'qemu-system-i386'
+
+function Get-TestQemuProcess {
+    Get-Process $script:TestQemuNames -ErrorAction SilentlyContinue
+}
 
 function Send-Hmp {
     <# Send one or more commands to QEMU's human monitor; returns its output. #>
@@ -75,12 +84,13 @@ function Start-TestVm {
         # Extra QEMU arguments. '-no-shutdown' keeps QEMU (and a throwaway
         # boot's disk overlay) alive when the guest powers off, which a
         # hibernate test needs: 'system_reset' then 'cont' boots it again.
-        [string]$ExtraArgs = ''
+        [string]$ExtraArgs = '',
+        [ValidateSet('whpx', 'tcg')][string]$Accel = 'whpx'
     )
 
     $disk = Join-Path $script:TestRoot 'vm\xp.qcow2'
     if (-not (Test-Path $disk)) { throw "No guest disk at $disk. Create and install it with scripts\vm.ps1." }
-    if (Get-Process qemu-system-i386 -ErrorAction SilentlyContinue) { throw 'QEMU is already running; Stop-TestVm first.' }
+    if (Get-TestQemuProcess) { throw 'QEMU is already running; Stop-TestVm first.' }
 
     $share = Join-Path $script:TestDir 'share'
     New-Item -ItemType Directory -Force $share | Out-Null
@@ -97,7 +107,8 @@ function Start-TestVm {
     Remove-Item (Join-Path $script:TestDir 'debug.log'), (Join-Path $script:TestDir 'trace.log') -ErrorAction SilentlyContinue
 
     $arguments = @(
-        '-machine pc -accel tcg -m 1024',
+        # qemu64 advertises AMD SVM, which WHPX on an Intel host cannot provide.
+        "-machine pc -accel $Accel -cpu qemu64,-svm -m 1024",
         "-drive file=$disk,if=ide,index=0,media=disk",
         '-usb -device usb-tablet -nic user,model=rtl8139 -rtc base=localtime',
         '-vga none -device virtio-vga',
@@ -112,14 +123,14 @@ function Start-TestVm {
     if ($ExtraArgs) { $arguments = "$arguments $ExtraArgs" }
 
     $style = if ($Display -eq 'none') { 'Hidden' } else { 'Normal' }
-    $process = Start-Process (Join-Path $script:TestQemuDir 'qemu-system-i386.exe') -ArgumentList $arguments `
+    $process = Start-Process (Join-Path $script:TestQemuDir 'qemu-system-x86_64.exe') -ArgumentList $arguments `
         -PassThru -WindowStyle $style -RedirectStandardError (Join-Path $script:TestDir 'qemu.err')
     "QEMU started, pid $($process.Id)$(if (-not $Persist) { ' (guest writes are discarded)' })"
 }
 
 function Stop-TestVm {
     <# Kill QEMU. With the default -snapshot boot nothing is lost. #>
-    Get-Process qemu-system-i386 -ErrorAction SilentlyContinue | Stop-Process -Force
+    Get-TestQemuProcess | Stop-Process -Force
 }
 
 function Send-Key {
@@ -212,7 +223,7 @@ function Resize-TestVmWindow {
 [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
 '@
     }
-    $process = Get-Process qemu-system-i386 -ErrorAction SilentlyContinue |
+    $process = Get-TestQemuProcess |
         Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
     if (-not $process) { throw 'No QEMU window. Start-TestVm -Display sdl.' }
 
