@@ -26,14 +26,15 @@ Not supported: 3D, 8bpp and 16bpp modes, more than one monitor, XP x64.
 | `tools\viogpusvc\` | `viogpusvc.exe` | Resize helper, started at logon |
 | `tools\drvinst\` | `drvinst.exe` | Installs the driver in the guest without the hardware wizard; `drvinst <inf> <hardware id>` installs another display driver |
 | `tools\gfxbench\` | `gfxbench.exe` | Display benchmark any XP display driver can run: throughput, and `gfxbench latency` for time to the QEMU window. Used by `scripts\bench.ps1` and `scripts\latency.ps1`; see [BENCHMARKS.md](BENCHMARKS.md) |
-| `tools\ddtest\` | `ddtest.exe` | DirectDraw test: draws a striped block through a locked primary surface; `ddtest burst` hammers lock and unlock; `ddtest paths` draws GDI lines and shapes to check their dirty rectangles; `ddtest bench` times three workloads with the flush hold-off off and on; `ddtest frames` times DirectDraw blits and video playback and checks the blits' pixels (`ddtest frames app` makes the application convert the video even when the driver offers YUY2 surfaces); `ddtest yuv` checks the driver's YUY2, UYVY and YV12 conversion pixel by pixel and times it; `ddtest simd` checks the driver's SSE2 key and conversion routines against its scalar ones and times both in one boot; `ddtest overlay` shows YUY2, UYVY and YV12 overlays, checks the composited screen pixel by pixel after each change, and times frames through an overlay (use 1920×1080); `ddtest source` shows a video-memory surface by moving the transfer source (checked display driver only) |
+| `tools\ddtest\` | `ddtest.exe` | DirectDraw test: draws a striped block through a locked primary surface; `ddtest burst` hammers lock and unlock; `ddtest paths` draws GDI lines and shapes to check their dirty rectangles; `ddtest bench` times three workloads with the flush hold-off off and on; `ddtest frames` times DirectDraw blits and video playback and checks the blits' pixels (`ddtest frames app` makes the application convert the video even when the driver offers YUY2 surfaces); `ddtest yuv` checks the driver's YUY2, UYVY and YV12 conversion pixel by pixel and times it; `ddtest simd [repeat]` checks the driver's SSE2 key and conversion routines against its scalar ones and times both in one boot (pass a repeat of 10 or more under hardware virtualization, where the default counts finish too quickly to time); `ddtest overlay` shows YUY2, UYVY and YV12 overlays, checks the composited screen pixel by pixel after each change, and times frames through an overlay (use 1920×1080); `ddtest source` shows a video-memory surface by moving the transfer source (checked display driver only) |
 | `inc\` | | Private IOCTLs shared by the drivers and the helper |
 | `scripts\` | | Guest management and test helpers |
 
 ## Requirements
 
-- **Windows Driver Kit 7.1.0** (7600.16385.1), the last kit that targets XP. `build.cmd` expects it at `D:\WinDDK\7600.16385.1`; set `WDKROOT` if yours is elsewhere.
+- **Windows Driver Kit 7.1.0** (7600.16385.1), the last kit that targets XP. `build.cmd` and `scripts\vm.ps1` look for it at `D:\WinDDK\7600.16385.1`, then `C:\WinDDK\7600.16385.1`; set `WDKROOT` if yours is elsewhere.
 - **QEMU for Windows.** Developed against 11.1.0 at `C:\Program Files\qemu`.
+- **Hardware virtualization**, which the scripts use by default: VT-x or AMD-V on in the firmware, and the Windows Hypervisor Platform feature turned on. They run `qemu-system-x86_64`, the only Windows build of QEMU with WHPX, on the same 32-bit guest disk. Pass `-Accel tcg` to `vm.ps1` or `Start-TestVm` for pure emulation where WHPX is missing.
 - **A Windows XP SP3 32-bit install ISO** and licence.
 - The repository path must not contain spaces; the WDK's `build` tool does not cope with them.
 
@@ -68,7 +69,7 @@ qemu-img snapshot -c clean-install vm\xp.qcow2
 .\scripts\vm.ps1 run -Display virtio
 ```
 
-This boots the guest on `virtio-vga` and puts the build output on a read-only USB stick. In the guest:
+This boots the guest on `virtio-vga` and puts the build output on a read-only USB stick. It runs under hardware virtualization; add `-Accel tcg` for pure emulation. In the guest:
 
 1. Cancel the Found New Hardware wizard. Until you do, XP will not mount the USB stick.
 2. Wait for drive `E:` to appear, then run `E:\drvinst.exe`.
@@ -117,13 +118,15 @@ Resize-TestVmWindow 1300 760
 Get-DriverLog -Brief | Select-Object -Last 5
 ```
 
+To read `ddtest`'s log (`C:\ddtest.log` in the guest) on the host, start the guest with `-SerialFile "$PWD\vm\test\serial.bin"` and run, for example, `Invoke-GuestRun 'cmd /c e:\ddtest.exe simd 20 & type c:\ddtest.log > com1'`. Each `ddtest` mode waits a minute before it exits, so the log arrives about a minute after the test ends.
+
 `Update-Driver` expects a guest that already has the driver; use `Install-Driver` for one still on stock VGA. The comment at the top of the script lists the helpers and their limits. The main one: screenshots do not include the hardware cursor, so cursor tests rely on `Get-CursorTrace`.
 
 ## Known gaps
 
 - **No standby.** The driver refuses it: XP shows "System Standby Failed" and keeps running. Waking from standby ended in a bugcheck and the cause was not found. Hibernate works. See [DESIGN.md](DESIGN.md) section 5.7.
 - DirectDraw applications that need 16-bit colour do not run, which includes `dxdiag`'s full-screen DirectDraw test and many older full-screen games. The driver offers 32bpp modes only; `dxdiag`'s windowed tests pass.
-- **GDI calls are slow.** Each hooked call costs about 0.8 ms in the guest under WHPX, and about 5 ms when an application has set 1 ms timer resolution, so a dialog-sized repaint takes about half a second; QXL and std VGA take 34–60 ms. Single changes reach a local window as fast as with the other drivers. See [BENCHMARKS.md](BENCHMARKS.md).
+- **GDI calls are slow.** Each hooked call costs about 0.8 ms in the guest under WHPX, and about 5 ms when an application has set 1 ms timer resolution, so a dialog-sized repaint takes about half a second; QXL and std VGA take 34–60 ms. Single changes reach a local window as fast as with the other drivers. See [BENCHMARKS.md](BENCHMARKS.md). Those figures come from a host that was itself a VMware virtual machine; on a real Xeon host, `ddtest bench`'s small `TextOut` calls took about 0.2 ms each at the default tick (DESIGN.md section 8).
 - The outlined I-beam has been checked in the driver log and QEMU's cursor trace, not by eye in a QEMU window.
 - Alpha cursors are converted from XP's premultiplied pixels to straight alpha for QEMU. The difference has not been checked on screen: XP's stock cursors look the same either way, so it would take a cursor with partly transparent coloured pixels.
 - Seen once and not reproduced: after a resolution change the hardware cursor vanished until the next cursor-shape change. The guest was not hiding it, so QEMU's window is the suspect.

@@ -8,7 +8,7 @@ A two-part XPDM driver (video miniport plus GDI display driver) that drives QEMU
 
 **In scope:** one scanout, 32bpp, arbitrary resolutions, hardware cursor, host-driven resize, DirectDraw with an off-screen heap, guest-side blits, YUV surfaces, an overlay, page flipping and faked vertical-blank timing (sections 9.5 and 12).
 
-**Planned:** nothing beyond the open items in 12.10, which need real applications or a hardware-virtualized guest.
+**Planned:** nothing beyond the open items in 12.10, which need real applications or, for flip timing, a slower host.
 
 **Out of scope:** 3D (virgl), 8/16bpp modes, multi-monitor, XP x64, blob resources.
 
@@ -16,12 +16,12 @@ Wire-format numbers below are from memory of the virtio 1.2 spec (section 5.7) a
 
 ### 1.1 Implementation status
 
-Tested in an XP SP3 guest under QEMU 11.1 (TCG), driven headless by keystrokes and absolute mouse events, with QEMU's `virtio_gpu_update_cursor` trace and a port-0xE9 debug log as evidence.
+Tested in an XP SP3 guest under QEMU 11.1 (TCG) and, for the measurements in sections 8, 12.11 and 12.12, the same guest under hardware virtualization (WHPX), driven headless by keystrokes and absolute mouse events, with QEMU's `virtio_gpu_update_cursor` trace and a port-0xE9 debug log as evidence.
 
 | Area | State |
 |---|---|
 | Transport, bring-up, mode list, mode set (sections 3, 5.1, 5.2) | Working |
-| Drawing hooks and flush (sections 5.3, 8, 9.3) | Working. Flushes are batched once per clock tick (section 8); measured under TCG only |
+| Drawing hooks and flush (sections 5.3, 8, 9.3) | Working. Flushes are batched once per clock tick (section 8); measured under TCG and WHPX, and it gains more under WHPX. Each hooked GDI call is slow next to QXL and std VGA ([BENCHMARKS.md](BENCHMARKS.md)) |
 | Hardware cursor (sections 5.4, 5.5, 9.4) | Working as far as the host trace shows; on-screen appearance not checked |
 | Reset and power (section 5.7) | Full-screen text and back works, as do the reset at shutdown, hibernate and resume, and the bugcheck screen. **Standby (S3) is refused by the driver**, because waking from it ends in a bugcheck |
 | Mode change at run time | Not exercised |
@@ -29,7 +29,7 @@ Tested in an XP SP3 guest under QEMU 11.1 (TCG), driven headless by keystrokes a
 | DirectDraw and video-memory sharing (sections 7, 9.5) | Working windowed, including `dxdiag`'s windowed tests (run before the heap existed). `dxdiag`'s full-screen test cannot run: it needs 16-bit colour, which is out of scope |
 | Off-screen heap, `DdBlt`, transfer source (12.3 to 12.5) | Working in `ddtest`, which checks the copy and colour-key results pixel by pixel. Not yet tried with real applications, a mode change, or a layered window over a blit |
 | YUY2, UYVY and YV12 surfaces, converting blit (12.5) | Working in `ddtest yuv`, which checks 1:1, shrunk and stretched conversions pixel by pixel. Not yet tried with a real video player. YV12 to YV12 blits are refused by DirectDraw itself |
-| SSE2 key and conversion routines (12.12) | Working in `ddtest simd`, which checks them against the scalar routines pixel by pixel. Off by default under QEMU's TCG, where they make the YUV conversion slower; on elsewhere, but not yet measured on a hardware-virtualized guest |
+| SSE2 key and conversion routines (12.12) | Working in `ddtest simd`, which checks them against the scalar routines pixel by pixel. Off by default under QEMU's TCG, where they make the YUV conversion slower; on elsewhere. On a WHPX guest they convert 1.6 to 2.7× faster than the scalar routines |
 | Overlay (12.6) | Working in `ddtest overlay`, which checks the composite region pixel by pixel after each change for YUY2, UYVY and YV12, and a host screenshot showed the video through the key. Not yet tried with a real video player, a mode change or a full-screen text switch while shown |
 | Page flipping, overlay flipping chains, timing calls (12.7) | Working in `ddtest flip`, which checks after every flip of a primary chain in exclusive mode that the host reads the front buffer, and after every flip of a YUY2, UYVY or YV12 overlay chain the composite region pixel by pixel; a host screenshot showed a flipped-to back buffer. Not yet tried with a real full-screen game or player, or with Alt+Tab out of exclusive mode |
 | `DrvResetPDEV` | Not needed; see section 9.1 |
@@ -261,8 +261,21 @@ All of this runs under one spin lock, using preallocated request and response bu
 | 600 blits of 320×240 from memory | 1.42 s, 1.59 s | 0.97 s, 1.00 s | 603 → 63 |
 | 600 full-screen DirectDraw locks (with a balloon up, section 9.5) | 9.6 s, 9.2 s | 6.6 s, 6.4 s | 4,219 → 424 |
 
-The blit row is also the cost: an application drawing faster than the tick rate has most of its frames merged before the host sees them. Under hardware virtualization and in a local QEMU window, [BENCHMARKS.md](BENCHMARKS.md) measured each hooked GDI call at about 5 ms in the guest with the guest clock at 1 ms ticks (about 0.8 ms at the default tick), which makes repaints far slower than with QXL or std VGA; the flush path is the first suspect.
+The blit row is also the cost: an application drawing faster than the tick rate has most of its frames merged before the host sees them.
 
+**Measured again on a hardware-virtualized guest**: QEMU 11.1's `qemu-system-x86_64` with `-accel whpx` (Hyper-V's hypervisor through the Windows Hypervisor Platform) on a physical Intel Xeon E5-1620 v3 under Windows 10 22H2, the same guest disk, free build, 1920×1080, default guest tick, two passes each:
+
+| Workload | Off | On | Gain | Batches off → on |
+|---|---|---|---|---|
+| 20,000 small `TextOut` calls | 13.5 s, 12.1 s | 4.27 s, 4.25 s | 3.0× | 20,028 → 274 |
+| 600 blits of 320×240 from memory | 0.52 s, 0.47 s | 0.25 s, 0.25 s | 2.0× | 601 → 17 |
+| 600 full-screen DirectDraw locks | 1.42 s, 1.48 s | 0.20 s, 0.16 s | 8× | 603 → 14, 11 |
+
+- **The hold-off gains more on hardware than under TCG** (3.0× against 1.8× on text). The guest's own drawing got several times faster, but each round trip to the host did not shrink in proportion, so sending fewer of them matters more.
+- **The cost is the same kind:** 600 blits reached the host as 17 batches.
+- **Precision.** `ddtest` times with `GetTickCount`, which steps by 15.6 ms; the blit and lock rows last 10 to 95 steps, so their figures carry up to about 10%. Whether a balloon was up during the lock row, as it was under TCG, was not checked.
+
+**GDI call cost and latency.** Under hardware virtualization and in a local QEMU window, [BENCHMARKS.md](BENCHMARKS.md) measured each hooked GDI call at about 5 ms in the guest with the guest clock at 1 ms ticks (about 0.8 ms at the default tick), which makes repaints far slower than with QXL or std VGA; the flush path is the first suspect. That host was itself a VMware virtual machine. On the physical host above, the text row works out at about 0.21 ms a call with the hold-off and 0.64 ms without, at the default tick; a 1 ms tick was not tried there.
 **Tuning and limits.** `VIOGPU_FLUSH_HOLDOFF_MS` in the miniport sets the default; 0 turns the hold-off off. `IOCTL_VIOGPU_FLUSH_CONTROL` (section 6.3) changes it at run time and returns the counters; any process can reach it through `ExtEscape`, which is acceptable for measuring but should be reviewed before release. A device reset leaves a running timer alone: it fires, finds nothing pending and clears its flag. The timer is never cancelled, on the assumption that the miniport is not unloaded while the system runs.
 
 **Rejected: display-side throttle plus GDI's sync timer.** An earlier version of this section had the display driver hold back rectangles drawn within 8 ms of its last flush and rely on `DrvSynchronizeSurface` with `DSS_TIMER_EVENT` (`GCAPS2_SYNCTIMER`) to send them. Measured in the XP SP3 test guest under QEMU TCG, that timer fired 64 times in 4,781 ms, about 75 ms apart, so a held-back rectangle could wait that long. Two details from that experiment, in case the sync path is ever wanted again: GDI only calls `DrvSynchronizeSurface` if `HOOK_SYNCHRONIZE` is among the surface's hook flags, and it also calls it with `fl` 0 before touching the surface directly.
@@ -507,7 +520,7 @@ Not confirmed: what happens if a transfer runs past the end of the backing (the 
 1. ~~Add playback and blit frame-rate workloads, so each step below has a before and after.~~ Done as `ddtest frames`; baseline in 12.11.
 2. ~~Video memory block, heap, transfer source, lock tracking for off-screen surfaces, plain `DdBlt`.~~ Done; results in 12.11.
 3. ~~FourCC surfaces and the converting blit.~~ Done: YUY2, UYVY and YV12, with the conversion reworked twice for speed and the display driver's free build moved to `/Oxt`; results in 12.11.
-4. ~~SIMD (MMX or SSE2) versions of the routines that gain from them, starting by confirming why the keyed blit lost to DirectDraw's emulation in step 2 (12.12). Before the overlay, so that its compositing loop is written against the fast key and conversion routines.~~ Done: SSE2 key and 1:1 conversion, checked exact; under TCG they lose on the conversion, so they start off there (12.12).
+4. ~~SIMD (MMX or SSE2) versions of the routines that gain from them, starting by confirming why the keyed blit lost to DirectDraw's emulation in step 2 (12.12). Before the overlay, so that its compositing loop is written against the fast key and conversion routines.~~ Done: SSE2 key and 1:1 conversion, checked exact; under TCG they lose on the conversion, so they start off there, and on a WHPX guest they win (12.12).
 5. ~~Overlay.~~ Done: one YUV overlay with or without a destination key, composited in the display driver's flush path (12.6); results in 12.11. Overlay flipping chains moved to step 6.
 6. ~~Flip and the timing calls, including flipping chains of overlay surfaces.~~ Done: primary and overlay chains flip by offset, vertical-sync flips are paced by a faked 60 Hz blank, and `FlipToGDISurface` follows what XP actually calls (12.7); results in 12.11.
 
@@ -515,9 +528,9 @@ Not confirmed: what happens if a transfer runs past the end of the backing (the 
 
 1. Which capability bits VMR-7 and the older Video Renderer need before they choose off-screen FourCC surfaces or an overlay over drawing through GDI. Test with real players in the guest.
 2. ~~The floating-point and processor-feature items in 12.12. (The allocation and pitch items in 12.3 are confirmed.)~~ Confirmed (12.12).
-3. Whether scalar conversion is fast enough at DVD and 720p sizes. TCG makes guest CPU work look expensive and the host round trip cheap, the reverse of the hardware-virtualized guest this is meant for, so judge on such a guest if one is available.
+3. ~~Whether scalar conversion is fast enough at DVD and 720p sizes.~~ Yes, on a WHPX guest: about 775 fps 1:1 and 550 fps to 1080×720 for YUY2 at 720×480, and SSE2 is 1.6 to 2.7× faster again (12.12).
 4. ~~That the transfer-source trick works on QEMU 11.1 in practice.~~ Confirmed (12.4).
-5. Whether video through a YUY2 or YV12 surface converted by the driver beats the application converting to RGB itself on a hardware-virtualized guest. Under TCG it is about 20% behind (12.11). If it is behind there too, the FourCC formats still matter for players that only use FourCC surfaces, and for the overlay (12.6), which needs them.
+5. ~~Whether video through a YUY2 or YV12 surface converted by the driver beats the application converting to RGB itself on a hardware-virtualized guest.~~ Likely yes: on a WHPX guest the YUY2 path ran about 24% ahead (607.9 against 491.4 fps), where under TCG it is about 20% behind. One run of each; YV12 was not timed this way (12.11).
 6. Flipping with a real full-screen DirectDraw game or player, and Alt+Tab out of and back into one. `ddtest flip` covers the calls one application makes in order; it does not cover a mode change into exclusive mode, losing surfaces on Alt+Tab, or restoring them.
 7. Whether an application that writes the buffer it just flipped away from, as soon as the faked blank allows, can tear a frame the host has not finished reading (12.7). Under TCG at 1920×1080 the host keeps up with 60 flips a second; on a slower host, or at a larger mode, it may not.
 
@@ -560,7 +573,7 @@ The tool also reads back the primary after the copy and key workloads and counts
 | video (converted by the application into a video-memory surface) | 3,813 / 3,844 | 52.4 / 52.0 | 207 | 2.2× |
 
 - **Build matters.** WDK checked builds are compiled without optimisation, and the blit loops now run in the display driver: with the checked build, key ran at 359 fps and fill at 526. The baseline was measured with checked drivers, but its blits ran in DirectDraw's own emulation in user mode, so the driver build should matter little there; it was not re-measured with a free build.
-- **Key is slower than DirectDraw's emulation**, even with a dedicated 1:1 loop (it was 340 fps through the stretch loop). The emulation was presumed to use MMX; in fact, for this workload, it blits from a run-length encoding of the source that it caches (12.12). Whether to keep claiming `DDCAPS_COLORKEY` is open: without it, DirectDraw would do keyed blits itself through locks, as in the baseline. Decide after the SIMD step (12.12), on a hardware-virtualized guest if one is available (12.10 item 3). With the compiler settings below, key ran at 582 to 686 fps over three boots, level with the emulation.
+- **Key is slower than DirectDraw's emulation**, even with a dedicated 1:1 loop (it was 340 fps through the stretch loop). The emulation was presumed to use MMX; in fact, for this workload, it blits from a run-length encoding of the source that it caches (12.12). Whether to keep claiming `DDCAPS_COLORKEY` is open: without it, DirectDraw would do keyed blits itself through locks, as in the baseline. Decide after the SIMD step (12.12). With the compiler settings below, key ran at 582 to 686 fps over three boots, level with the emulation.
 
 **Compiler settings.** The WDK 7.1 compiler (`cl` 15.00.30729.207) builds `fre` with `/Oxs /Oy-`, which optimises for size and keeps the frame pointer, and `chk` with `/Od /Oi`, not optimised. Since step 3 the display driver's free build uses `/Oxt` (favour speed), set with `MSC_OPTIMIZATION` in `display\sources`, and omits the frame pointer in `ddraw.c` with `#pragma optimize("y", on)`. A pragma is needed because the WDK's `i386mk.inc` appends `/Oy-` after `MSC_OPTIMIZATION`. The compiler's assembly listing confirms that `DdBlt`, into which all the blit loops are inlined, then uses EBP as an ordinary register. Measured with step 3's code before the conversion change below, free builds, one run each, hold-off 1 ms:
 
@@ -623,6 +636,23 @@ Rest of `frames` on the last build, two passes (`frames` and `frames app`): copy
 - **Other workloads unchanged.** In the same boot, `ddtest overlay`: 40.8 fps overlay, 58.9 blit, 0 wrong. `ddtest frames`: copy 533, stretch 280, key 662, fill 960, video 60.3 fps, copy and key checks 0 wrong; all within the spread between boots of step 5's figures.
 - In the checked build, overlay chains flipped at 18 to 20 a second.
 
+**On a hardware-virtualized guest** (QEMU 11.1 with WHPX; host as in section 8), free build, one boot, hold-off 1 ms, SSE2 on (`ddtest simd` in the same boot reported them on). `ddtest frames`, then `ddtest frames app`:
+
+| Workload | fps, `frames` / `frames app` | Submits | TCG, after step 6 | Gain over TCG |
+|---|---|---|---|---|
+| copy | 3,209 / 2,740 | 13 / 15 | 533 | 5 to 6× |
+| stretch | 1,829 / 1,917 | 22 / 21 | 280 | 6.5 to 7× |
+| key | 1,923 / 2,264 | 21 / 18 | 662 | 3 to 3.4× |
+| fill | 3,209 / 2,956 | 13 / 14 | 960 | 3.1 to 3.3× |
+| video: YUY2 surface, converted by the driver | 607.9 | 22 | 60.3 | 10× |
+| video: converted by the application (`frames app`) | 491.4 | 27 | 70.3 (step 3) | 7× |
+
+Copy and key checks found 0 wrong pixels in both runs.
+
+- **On this guest the driver's conversion beats the application's**, by about 24% (607.9 against 491.4 fps), the reverse of TCG, where it was about 20% behind. This answers 12.10 item 5, with a caveat: one run of each, lasting 329 and 407 ms, and the other rows differ by up to 18% between the two runs. The order is likely, the size of the gap is not.
+- **Every workload runs faster than the host can be shown it.** The hold-off merged 600 frames into 13 to 22 batches, so what the user sees is set by the tick rate, not by the driver.
+- Not measured on this guest: `ddtest overlay`, `ddtest flip` and `ddtest yuv`'s timings.
+
 ### 12.12 SIMD routines (step 4 of 12.9)
 
 Everything `DdBlt` does runs on the guest CPU (12.1), and before this step it was plain C, one pixel at a time. Step 2 found one case where that loses: the 1:1 keyed blit ran at 486 fps, against 640 to 673 for DirectDraw's own emulation in user mode (12.11). Compiler settings closed most of that gap: built with `/Oxt` and without frame pointers, the same C loop ran at 582 to 686 fps over three boots (12.11), level with the emulation.
@@ -651,7 +681,7 @@ So a SIMD `vCopyKey` cannot beat the emulation on that workload by much: it stil
 - **Scalar stays.** It is the path for processors without SSE2, for small rectangles, and the reference the SIMD versions are checked against.
 - **Compiler.** WDK 7.1 ships `mmintrin.h`, `xmmintrin.h` and `emmintrin.h`, so use intrinsics, not inline assembly (except for `CPUID` if needed). Checked builds are not optimised, which hurts intrinsic code most, so judge speed on free builds only, as in 12.11.
 
-**Measuring.** Boots differ by up to about 15% (12.11), more than some of the effects here, so `ddtest simd` compares the two paths in one boot, switching them through `VIOGPU_ESCAPE_SIMD_CONTROL` (9.5). It first checks the SSE2 routines with the threshold at 0 and then the scalar ones, pixel by pixel against what the application computes: keyed blits of a sprite (an opaque block in a key border) and of a source whose key pixels are scattered and carry a nonzero X byte, whole and from an odd corner to an odd destination, plus a 3×10 blit; and for each YUV format, 1:1 from (1,1), an 11×4 blit from an odd pixel, a shrink and a stretch. Then it times each workload twice, scalar and SSE2 alternately. The application's own conversion and the stock `frames` and `yuv` runs are as in 12.11.
+**Measuring.** Boots differ by up to about 15% (12.11), more than some of the effects here, so `ddtest simd` compares the two paths in one boot, switching them through `VIOGPU_ESCAPE_SIMD_CONTROL` (9.5). It first checks the SSE2 routines with the threshold at 0 and then the scalar ones, pixel by pixel against what the application computes: keyed blits of a sprite (an opaque block in a key border) and of a source whose key pixels are scattered and carry a nonzero X byte, whole and from an odd corner to an odd destination, plus a 3×10 blit; and for each YUV format, 1:1 from (1,1), an 11×4 blit from an odd pixel, a shrink and a stretch. Then it times each workload twice, scalar and SSE2 alternately; `ddtest simd N` multiplies the timed frame counts by N. The application's own conversion and the stock `frames` and `yuv` runs are as in 12.11.
 
 **Correctness.** Every check found 0 wrong pixels, in checked and free builds, on both paths; `ddtest frames` and `ddtest yuv` also found none with SSE2 on.
 
@@ -670,9 +700,29 @@ So a SIMD `vCopyKey` cannot beat the emulation on that workload by much: it stil
 
 - **Under TCG, SSE2 loses on the conversion**, by about 30%, and roughly breaks even on the key. The likely reason: TCG emulates many SSE2 instructions, multiply-adds and packs among them, through calls to helper functions (from general knowledge of QEMU, not checked in its source), while the scalar loop's integer multiplies and adds become a few host instructions each. On the sprite the SSE2 key gains a little, because most four-pixel steps are all opaque or all key and skip the blend.
 - **The small blits** show that the save and restore cost little next to everything else a `Blt` costs under TCG (about 0.8 ms each).
-- **Not measured on hardware.** No hardware-virtualized guest is available here. On real SSE2 hardware the conversion would be expected to gain severalfold (8 pixels per handful of instructions against one pair per few dozen), but that is the expectation this whole section started from, and TCG cannot confirm it.
+- **Not measured on hardware** at the time. On real SSE2 hardware the conversion was expected to gain severalfold (8 pixels per handful of instructions against one pair per few dozen), but TCG could not confirm it. The results below do.
 
-**Decided: off under TCG, on elsewhere.** `DrvEnableDriver` reads `CPUID` leaf `0x40000000`; QEMU's TCG answers `TCGTCGTCGTCG` there, and a processor without a hypervisor answers with another leaf's data or zeros, which never match. Under TCG the routines start off, and the escape can still turn them on, which is how `ddtest simd` measures them; it reports `off (TCG)` and puts the setting back afterwards. On any other system, including KVM and other hypervisors, they start on from 256 pixels, on the expectation above, which still has to be measured on such a guest (12.10 item 3); if it does not hold there either, turn them off everywhere. **Checked** in the checked build under TCG: the log says the routines start off, `ddtest simd` reports `off (TCG)`, its checks with SSE2 forced on and with the scalar routines all found 0 wrong pixels, and the setting went back to off. The free build has the same detection (only the logging is checked-only) and was not rerun.
+**Results on a hardware-virtualized guest**: QEMU 11.1 with WHPX (host as in section 8), free build, one boot, `ddtest simd 20`. The default frame counts suit TCG; here they finish in a few `GetTickCount` steps (15.6 ms), so `ddtest simd` takes a repeat count that multiplies them. ms for the frames (scalar / SSE2, two passes):
+
+| Workload | Frames | Pass 1 | Pass 2 | SSE2 fps | SSE2 against scalar | Under TCG |
+|---|---|---|---|---|---|---|
+| key, sprite 320×240 | 12,000 | 3,281 / 3,000 | 3,250 / 2,781 | 4,151 | 1.12× | 1.08× |
+| key, scattered 320×240 | 12,000 | 3,297 / 2,860 | 3,266 / 2,890 | 4,173 | 1.14× | 0.95× |
+| key 8×8, SSE2 forced | 120,000 | 22,359 / 22,782 | 22,453 / 23,094 | 5,231 | 0.97× | 0.98× |
+| key 24×24, SSE2 forced | 120,000 | 23,172 / 23,312 | 24,172 / 25,047 | 4,962 | 0.97× | 0.95× |
+| YUY2 1:1, 720×480 | 2,000 | 2,532 / 1,000 | 2,625 / 937 | 2,065 | 2.66× | 0.69× |
+| YUY2 to 1080×720 | 2,000 | 3,547 / 2,187 | 3,750 / 2,125 | 927 | 1.69× | 0.79× |
+| YV12 1:1, 720×480 | 2,000 | 2,547 / 1,188 | 3,172 / 1,328 | 1,589 | 2.27× | 0.65× |
+| YV12 to 1080×720 | 2,000 | 3,609 / 2,296 | 4,437 / 2,859 | 775 | 1.56× | 0.71× |
+
+Every check found 0 wrong pixels on both paths. A run with the default counts in the same boot gave the same picture with coarser figures (2.57×, 1.39×, 1.88× and 1.43× for the four conversion rows).
+
+- **On hardware SSE2 wins the conversion**, by 2.3 to 2.7× at 1:1 and 1.6 to 1.7× stretched; the stretch keeps its scalar sampling (table above). The key gains about 13%.
+- **The save and restore cost about 4 µs a blit** (the forced 8×8 and 24×24 rows, against a `Blt` of about 0.19 ms), so a tiny blit loses about 3% to it. The 256-pixel threshold keeps those scalar; it was not tuned.
+- **Scalar alone is fast enough** for video (12.10 item 3): about 775 fps for YUY2 at 720×480 1:1 and 550 fps to 1080×720.
+- The YV12 rows' second pass is slower on both paths; the host is a desktop that was not kept idle, which is also why the comparison stays within one boot.
+
+**Decided: off under TCG, on elsewhere.** `DrvEnableDriver` reads `CPUID` leaf `0x40000000`; QEMU's TCG answers `TCGTCGTCGTCG` there, and a processor without a hypervisor answers with another leaf's data or zeros, which never match. Under TCG the routines start off, and the escape can still turn them on, which is how `ddtest simd` measures them; it reports `off (TCG)` and puts the setting back afterwards. On any other system, including KVM and other hypervisors, they start on from 256 pixels. **Confirmed** on a WHPX guest (above): the checked build logs `simd: not TCG` and `CPUID.1 EDX 078bfbfd (SSE2 1, FXSR 1), CR4 000006f8 (OSFXSR 1)`, the routines start on, and they win. **Checked** in the checked build under TCG: the log says the routines start off, `ddtest simd` reports `off (TCG)`, its checks with SSE2 forced on and with the scalar routines all found 0 wrong pixels, and the setting went back to off. The free build has the same detection (only the logging is checked-only) and was not rerun.
 
 **`DDCAPS_COLORKEY`.** The decision from 12.11 is now easier: the driver's key is level with or ahead of the emulation in `frames` (767 fps with SSE2 on, 582 to 686 scalar, against 640 to 673 for the emulation), and the emulation's only real advantage, its run-length cache, applies to whole-surface blits of unchanging sources. The recommendation is to keep claiming it; not yet decided.
 

@@ -31,10 +31,11 @@
  * pixel: 1:1, shrunk and stretched blits to the primary, a partial lock and
  * a YUV to YUV copy. It then times whole-frame conversions.
  *
- * "ddtest simd" checks the driver's SSE2 routines (DESIGN.md 12.12) with
- * them forced on for every size, keyed blits and YUV conversions at odd
+ * "ddtest simd [repeat]" checks the driver's SSE2 routines (DESIGN.md 12.12)
+ * with them forced on for every size, keyed blits and YUV conversions at odd
  * positions and widths, then times each against the scalar routine in the
- * same boot, switching between them with an escape.
+ * same boot, switching between them with an escape. repeat multiplies the
+ * timed frame counts, which are sized for TCG.
  *
  * "ddtest overlay" shows YUY2, UYVY and YV12 overlays with a destination
  * colour key and checks, pixel by pixel, the composite region the host reads
@@ -1327,11 +1328,16 @@ typedef struct _SIMD_TIMING {
  * "ddtest yuv" for each format (1:1 from an odd corner, shrunk, stretched).
  * Then each workload timed scalar and SSE2 alternately, twice over, in one
  * boot. Everything is noted first and printed at the end.
+ *
+ * repeat multiplies the frame counts. The defaults suit TCG; on a hardware-
+ * virtualized guest they finish in a few GetTickCount steps (15.6 ms), so
+ * pass 10 or more there.
  */
 static int
 Simd(
     LPDIRECTDRAW7 dd,
-    LPDIRECTDRAWSURFACE7 primary
+    LPDIRECTDRAWSURFACE7 primary,
+    int repeat
     )
 {
     static const DWORD formats[] = { FOURCC_YUY2, FOURCC_UYVY, FOURCC_YV12 };
@@ -1457,10 +1463,10 @@ Simd(
                     RECT smallDest = { keyDest.left, keyDest.top, keyDest.left + size, keyDest.top + size };
 
                     SimdControl(simd, 0, &state);
-                    timings[t].frames = SIMD_SMALL_FRAMES;
+                    timings[t].frames = SIMD_SMALL_FRAMES * repeat;
                     Sleep(200);
                     started = GetTickCount();
-                    for (i = 0; i < SIMD_SMALL_FRAMES; i++) {
+                    for (i = 0; i < timings[t].frames; i++) {
                         if (FAILED(IDirectDrawSurface7_Blt(primary, &smallDest, source, &smallSrc, flags,
                                                            NULL))) {
                             break;
@@ -1468,7 +1474,7 @@ Simd(
                     }
                 } else {
                     SimdControl(simd, original.MinPixels, &state);
-                    timings[t].frames = t < 4 ? SIMD_KEY_FRAMES : SIMD_YUV_FRAMES;
+                    timings[t].frames = (t < 4 ? SIMD_KEY_FRAMES : SIMD_YUV_FRAMES) * repeat;
                     Sleep(200);
                     started = GetTickCount();
                     for (i = 0; i < timings[t].frames; i++) {
@@ -2593,7 +2599,7 @@ main(
         int result = bench ? Bench(primary, argc > 2 ? (ULONG)atoi(argv[2]) : 1)
                    : framesMode ? Frames(dd, primary, argc > 2 && lstrcmpiA(argv[2], "app") == 0)
                    : yuvMode ? Yuv(dd, primary)
-                   : simdMode ? Simd(dd, primary)
+                   : simdMode ? Simd(dd, primary, argc > 2 && atoi(argv[2]) > 1 ? atoi(argv[2]) : 1)
                    : overlayMode ? Overlay(dd, primary)
                    : Source(dd, primary);
 
