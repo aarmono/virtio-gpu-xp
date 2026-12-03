@@ -14,5 +14,7 @@ if not exist "%WDKROOT%\bin\setenv.bat" (
 
 call "%WDKROOT%\bin\setenv.bat" %WDKROOT%\ %CFG% x86 WXP no_oacr
 cd /d "%~dp0"
-build -cZg
+rem build.exe, not build: cmd looks in the current folder first, and a bare
+rem "build" would find this script and run it again.
+build.exe -cZg
 exit /b %ERRORLEVEL%
