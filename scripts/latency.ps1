@@ -83,6 +83,7 @@ function Read-Latency([string]$path) {
             elseif ($text -match '^E (\d+) (\d+) (\d+)') { $guest["$($Matches[1])/$($Matches[2])"] = [double]$Matches[3] / 1000 }
             elseif ($text -match '^BEGIN id=(\d+) trial=(\S+)') { $names[[int]$Matches[1]] = $Matches[2] }
             elseif ($text -match '^DRIVER (.*)$') { $driver = $Matches[1] }
+            elseif ($text -match '^ERROR (.*)$') { Write-Warning "$(Split-Path $path -Leaf): $($Matches[1])" }
             elseif ($text -match '^FLUSH holdoff=(\d+)(?: burst=(\d+))?(?: shared=(\d+))?') {
                 $holdOffMs = [int]$Matches[1]
                 if ($Matches[2]) { $burstMaxMs = [int]$Matches[2] }

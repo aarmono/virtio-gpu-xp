@@ -4,8 +4,9 @@
 
 .DESCRIPTION
     Copies vm\xp.qcow2 (which already has this driver and a working std VGA
-    driver), installs the free build of this driver over it, then the Red Hat
-    QXL driver on qxl-vga, each followed by a clean shutdown. Takes about ten
+    driver), installs the free build of this driver over it with its
+    measurement controls allowed (Enable-DriverTuning), then the Red Hat QXL
+    driver on qxl-vga, each followed by a clean shutdown. Takes about ten
     minutes and drives the guest through testlib.ps1.
 
         .\scripts\bench-setup.ps1 -QxlDir vm\drivers\qxl-xp\x\xp\x86
@@ -38,6 +39,7 @@ Copy-Item $source $disk -Force
 Write-Host 'virtio-vga: installing the free build'
 Start-TestVm -Vga virtio -Disk $disk -Config fre -Persist | Write-Host
 Start-Sleep 75
+Enable-DriverTuning
 Update-Driver
 Stop-Guest
 

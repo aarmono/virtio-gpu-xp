@@ -451,6 +451,22 @@ DrvEscape(
             return 0;
         }
         memcpy(&control, pvIn, sizeof(control));
+        /* A change needs the miniport's tuning switch, as its own controls do. */
+        if (control.Enable != VIOGPU_SIMD_KEEP || control.MinPixels != VIOGPU_SIMD_KEEP) {
+            VIOGPU_FLUSH_CONTROL query;
+            VIOGPU_FLUSH_STATS stats;
+
+            query.HoldOffMs = VIOGPU_HOLDOFF_KEEP;
+            query.Note = 0;
+            query.BurstMaxMs = VIOGPU_HOLDOFF_KEEP;
+            query.Shared = VIOGPU_HOLDOFF_KEEP;
+            query.SharedCursor = VIOGPU_HOLDOFF_KEEP;
+            if (EngDeviceIoControl(ppdev->hDriver, IOCTL_VIOGPU_FLUSH_CONTROL,
+                                   &query, sizeof(query), &stats, sizeof(stats), &cjReturned) != 0 ||
+                !stats.Tuning) {
+                return 0;
+            }
+        }
         vSimdControl(ppdev, &control, &state);
         memcpy(pvOut, &state, sizeof(state));
         return 1;

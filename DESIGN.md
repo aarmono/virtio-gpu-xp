@@ -247,10 +247,23 @@ Defined with `CTL_CODE(FILE_DEVICE_VIDEO, 0x800 + n, METHOD_BUFFERED, FILE_ANY_A
 | 2 | `IOCTL_VIOGPU_SET_CURSOR` | position, visible flag, hot spot; pixels already in the shared cursor buffer | Sequence 5.4 |
 | 3 | `IOCTL_VIOGPU_MOVE_CURSOR` | position, visible flag | Sequence 5.5. Plain moves skip it while the shared gate is open |
 | 4 | `IOCTL_VIOGPU_GET_PREFERRED_MODE` | none | Sequence 5.6 step 3; returns the preferred size and a change counter |
-| 5 | `IOCTL_VIOGPU_FLUSH_CONTROL` | hold-off in ms (or keep), a note for the debug log, burst cap in ms (or keep), shared slots on or off (or keep), moves without the IOCTL on or off (or keep) | Sets the flush hold-off, its burst cap, whether the shared slots are used and whether the display driver sends moves itself (5.5), and returns the flush counters (section 8), the cursor counters and the transfer source (12.4). Also reachable from user mode as `VIOGPU_ESCAPE_FLUSH_CONTROL`, which `ddtest flip` uses to check where the host reads after each flip |
+| 5 | `IOCTL_VIOGPU_FLUSH_CONTROL` | hold-off in ms (or keep), a note for the debug log, burst cap in ms (or keep), shared slots on or off (or keep), moves without the IOCTL on or off (or keep) | Sets the flush hold-off, its burst cap, whether the shared slots are used and whether the display driver sends moves itself (5.5), and returns the flush counters (section 8), the cursor counters, the transfer source (12.4) and whether tuning is allowed (below). Any change is refused unless tuning is allowed. Also reachable from user mode as `VIOGPU_ESCAPE_FLUSH_CONTROL`, which `ddtest flip` uses to check where the host reads after each flip |
 | 6 | `IOCTL_VIOGPU_SET_SOURCE` | byte offset into video memory | Sets the transfer source and queues a full-screen flush (12.4). Refused unless the offset is a multiple of 4 and a whole screen fits after it. Reachable from user mode as `VIOGPU_ESCAPE_SET_SOURCE` in checked builds of the display driver only, for `ddtest source` |
 | 7 | `IOCTL_VIOGPU_GET_VIDEO_MEMORY` | none | Returns the video-memory layout (12.3): total size, primary region, heap and composite offsets and sizes; heap and composite are 0 if only the primary region could be allocated. Reachable from user mode as `VIOGPU_ESCAPE_GET_VIDEO_MEMORY`, which `ddtest overlay` uses to find the composite region in its mapping |
 | 8 | `IOCTL_VIOGPU_GET_FLUSH_SHARED` | none | Returns the kernel address of the shared block: the flush slots (section 8, step 7) and the cursor gate (5.5) |
+| 9 | `IOCTL_VIOGPU_PROBE` | an operation and a count of up to 100,000 | Repeats the operation inside `HwStartIO` and stamps the time stamp counter on the way in and out, for `ddtest ioctl`. Refused unless tuning is allowed. Reachable from user mode as `VIOGPU_ESCAPE_PROBE` |
+
+**Tuning switch.** Any process on the desktop can send these escapes with `ExtEscape` on a screen DC. Measurements need the controls in free builds, but a normal install shouldn't let any program slow the display down. A free build therefore refuses any change through `IOCTL_VIOGPU_FLUSH_CONTROL`, any change through the display driver's `VIOGPU_ESCAPE_SIMD_CONTROL` (12.12), and `IOCTL_VIOGPU_PROBE`, unless this value is set:
+
+```
+reg add HKLM\SYSTEM\CurrentControlSet\Services\viogpu\Parameters /v AllowTuning /t REG_DWORD /d 1 /f
+```
+
+- **When it's read:** the miniport reads it once, in `HwFindAdapter`, so the value takes effect after a reboot.
+- **What still works without it:** reading the settings and counters.
+- **Checked builds:** these always allow tuning.
+- **Where it lives:** in the service key, because its path is the same on every install. `VideoPortGetRegistryParameters` reads the device's own key instead, and that key's name holds a GUID chosen at install time.
+- **Setting it in the test guest:** `Enable-DriverTuning` in `scripts\testlib.ps1` sets it, and `scripts\bench-setup.ps1` calls it for the bench disk.
 
 ## 7. Framebuffer memory
 

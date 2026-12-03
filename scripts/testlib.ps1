@@ -273,6 +273,20 @@ function Invoke-GuestRun {
     Send-Key 'ret'
 }
 
+function Enable-DriverTuning {
+    <#
+        Let a free build's measurement controls change the driver's settings
+        (inc\viogpu_ioctl.h, VIOGPU_TUNING_VALUE): ddtest's bench, calls,
+        stress, pointer, ioctl and simd modes, and gfxbench latency with a
+        hold-off, burst cap or shared setting. Read at boot, so call it
+        before Update-Driver's reboot or reboot after it. Call once the
+        desktop is up; the guest needs the driver's service key, which any
+        earlier install of it made.
+    #>
+    Invoke-GuestRun 'reg add HKLM\SYSTEM\CurrentControlSet\Services\viogpu\Parameters /v AllowTuning /t REG_DWORD /d 1 /f'
+    Start-Sleep 5
+}
+
 function Update-Driver {
     <#
         For a guest that already has the driver: reinstall it from E:, accept

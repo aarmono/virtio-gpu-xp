@@ -206,6 +206,28 @@ FlushControl(
     return result > 0;
 }
 
+/*
+ * For the modes that change the driver's settings or run its probe: TRUE,
+ * with a note on how to allow it, if this build refuses them (viogpu_ioctl.h,
+ * VIOGPU_TUNING_VALUE). A driver without the escape is left to the mode.
+ */
+static BOOL
+TuningRefused(
+    void
+    )
+{
+    VIOGPU_FLUSH_STATS stats;
+
+    if (!FlushControl(VIOGPU_HOLDOFF_KEEP, 0, &stats) || stats.Tuning) {
+        return FALSE;
+    }
+    Report("This mode changes the driver's settings. A free build allows that only with\n"
+           "  reg add HKLM\\SYSTEM\\CurrentControlSet\\Services\\viogpu\\Parameters "
+           "/v AllowTuning /t REG_DWORD /d 1 /f\n"
+           "and a reboot (DESIGN.md section 6.3).\n");
+    return TRUE;
+}
+
 /* Many small GDI calls, as a console or a document being typed and scrolled makes. */
 static void
 BenchText(
@@ -3505,6 +3527,13 @@ main(
     int y;
 
     g_log = fopen("C:\\ddtest.log", "w");
+
+    if ((bench || simdMode || callsMode || stressMode || pointerMode || ioctlMode) && TuningRefused()) {
+        if (g_log != NULL) {
+            fclose(g_log);
+        }
+        return 1;
+    }
 
     if (callsMode) {
         int result = Calls(argc > 2 && atoi(argv[2]) > 0 ? (DWORD)atoi(argv[2]) : 20000);

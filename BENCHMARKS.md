@@ -364,6 +364,8 @@ Everything below is in the repository except the guest disk, the XP ISO and the 
    ```
 
    It copies `vm\xp.qcow2` to `vm\xp-bench.qcow2`, installs the free build of this driver on virtio-vga and QXL on qxl-vga, and shuts the guest down cleanly after each (about ten minutes). std VGA keeps whatever driver `vm\xp.qcow2` already has, so check that it runs 32bpp first. Run it again with `-Force` after a driver change you want to measure.
+
+   It also sets the driver's tuning switch (DESIGN.md 6.3). Without it, a free build refuses `-HoldOff`, `-BurstMax` and `-Shared`, and ddtest's bench, calls, stress, pointer, ioctl and simd modes. A bench disk made before the switch existed doesn't have it set. Run `-Force` again, or boot the disk with `-Persist` and call `Enable-DriverTuning` before installing the new build.
 3. **Latency:**
 
    ```powershell

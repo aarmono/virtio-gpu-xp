@@ -94,6 +94,36 @@ __declspec(dllimport) BOOLEAN __stdcall KeSetTimer(PVOID Timer, LARGE_INTEGER Du
 
 #define VIOGPU_KOBJECT_QWORDS       8       /* 64 bytes: room for either object */
 
+/*
+ * Nor a read of the driver's service key, where the measurement switch
+ * (VIOGPU_TUNING_VALUE) lives at a path that does not depend on the install.
+ * VideoPortGetRegistryParameters reads the device's own key, whose name
+ * holds a GUID chosen at install time.
+ */
+typedef LONG (__stdcall *VIOGPU_QUERY_ROUTINE)(PWSTR ValueName, ULONG ValueType, PVOID ValueData,
+                                               ULONG ValueLength, PVOID Context, PVOID EntryContext);
+
+typedef struct _VIOGPU_QUERY_TABLE {    /* RTL_QUERY_REGISTRY_TABLE */
+    VIOGPU_QUERY_ROUTINE QueryRoutine;
+    ULONG Flags;
+    PWSTR Name;
+    PVOID EntryContext;
+    ULONG DefaultType;
+    PVOID DefaultData;
+    ULONG DefaultLength;
+} VIOGPU_QUERY_TABLE;
+
+__declspec(dllimport) LONG __stdcall RtlQueryRegistryValues(ULONG RelativeTo, const WCHAR *Path,
+                                                            VIOGPU_QUERY_TABLE *QueryTable,
+                                                            PVOID Context, PVOID Environment);
+
+#define VIOGPU_RTL_REGISTRY_SERVICES    1
+#define VIOGPU_REG_DWORD                4
+
+#ifndef ERROR_ACCESS_DENIED     /* not in dderror.h; any failure fails EngDeviceIoControl */
+#define ERROR_ACCESS_DENIED             5L
+#endif
+
 #define VIOGPU_USER_MODE            1       /* KPROCESSOR_MODE UserMode */
 #define VIOGPU_MM_CACHED            1       /* MEMORY_CACHING_TYPE MmCached */
 #define VIOGPU_NORMAL_PAGE_PRIORITY 16      /* MM_PAGE_PRIORITY NormalPagePriority */
@@ -284,6 +314,7 @@ typedef struct _VIOGPU_DEVICE_EXTENSION {
     BOOLEAN CursorMovePending;
     BOOLEAN CursorVisible;
     BOOLEAN SharedCursorEnabled;    /* let the display driver send moves (Shared->Cursor) */
+    BOOLEAN Tuning;             /* the measurement controls may change settings (VIOGPU_TUNING_VALUE) */
     LONG CursorX;               /* hot spot position on screen */
     LONG CursorY;
     ULONG CursorHotX;
@@ -1441,12 +1472,62 @@ ViogpuSetSource(
     return ok;
 }
 
+/* RtlQueryRegistryValues callback: take VIOGPU_TUNING_VALUE if it is a DWORD. */
+static LONG __stdcall
+ViogpuTuningValue(
+    PWSTR ValueName,
+    ULONG ValueType,
+    PVOID ValueData,
+    ULONG ValueLength,
+    PVOID Context,
+    PVOID EntryContext
+    )
+{
+    UNREFERENCED_PARAMETER(ValueName);
+    UNREFERENCED_PARAMETER(Context);
+
+    if (ValueType == VIOGPU_REG_DWORD && ValueLength == sizeof(ULONG)) {
+        *(ULONG *)EntryContext = *(ULONG *)ValueData;
+    }
+    return 0;   /* STATUS_SUCCESS: a value of another type is ignored */
+}
+
+/*
+ * May the measurement controls change settings? Any process can reach them
+ * through ExtEscape, so a free build needs the switch in the service key
+ * (viogpu_ioctl.h); a checked build always allows them. PASSIVE_LEVEL.
+ */
+static BOOLEAN
+ViogpuReadTuning(
+    VOID
+    )
+{
+    VIOGPU_QUERY_TABLE table[2];
+    ULONG value = 0;
+    LONG status;
+
+    VideoPortZeroMemory(table, sizeof(table));
+    table[0].QueryRoutine = ViogpuTuningValue;
+    table[0].Name = VIOGPU_TUNING_VALUE;
+    table[0].EntryContext = &value;
+    status = RtlQueryRegistryValues(VIOGPU_RTL_REGISTRY_SERVICES, VIOGPU_TUNING_KEY, table, NULL, NULL);
+    ViogpuLog(("tuning: %ws %u (status %x)\n", VIOGPU_TUNING_VALUE, value, status));
+    UNREFERENCED_PARAMETER(status);
+#if DBG
+    return TRUE;
+#else
+    return (BOOLEAN)(value == 1);
+#endif
+}
+
 /*
  * IOCTL_VIOGPU_FLUSH_CONTROL: report the counters; optionally set the
  * hold-off, its burst cap and whether the shared slots are used. Control is
- * a copy: the buffered IOCTL's input and output share memory.
+ * a copy: the buffered IOCTL's input and output share memory. Returns FALSE,
+ * changing nothing and reporting nothing, for a change while tuning is not
+ * allowed.
  */
-static VOID
+static BOOLEAN
 ViogpuFlushControl(
     PVIOGPU_DEVICE_EXTENSION Ext,
     const VIOGPU_FLUSH_CONTROL *Control,
@@ -1458,6 +1539,13 @@ ViogpuFlushControl(
     UCHAR irql;
 
     UNREFERENCED_PARAMETER(note);
+
+    if (!Ext->Tuning &&
+        (Control->HoldOffMs != VIOGPU_HOLDOFF_KEEP || Control->BurstMaxMs != VIOGPU_HOLDOFF_KEEP ||
+         Control->Shared != VIOGPU_HOLDOFF_KEEP || Control->SharedCursor != VIOGPU_HOLDOFF_KEEP)) {
+        ViogpuLog(("flush control: change refused, tuning not allowed\n"));
+        return FALSE;
+    }
 
     VideoPortAcquireSpinLock(Ext, Ext->Lock, &irql);
     if (Control->HoldOffMs != VIOGPU_HOLDOFF_KEEP) {
@@ -1491,6 +1579,7 @@ ViogpuFlushControl(
     Stats->Rects = Ext->FlushRects;
     Stats->TimerFires = Ext->FlushTimerFires;
     Stats->SourceOffset = Ext->SourceOffset;
+    Stats->Tuning = Ext->Tuning;
     VideoPortReleaseSpinLock(Ext, Ext->Lock, irql);
 
     ViogpuLog(("flush control: note %u, hold-off %u ms (burst %u ms, shared %u), %u requests (%u shared), %u submits, %u rects, %u timer\n",
@@ -1498,6 +1587,7 @@ ViogpuFlushControl(
                Stats->SharedRequests, Stats->Submits, Stats->Rects, Stats->TimerFires));
     ViogpuLog(("cursor: shared %u, %u moves sent by the display driver (%u left), %u sent here\n",
                Stats->SharedCursor, Stats->CursorMoves, Stats->CursorLeft, Stats->CursorSends));
+    return TRUE;
 }
 
 static VOID
@@ -2329,6 +2419,7 @@ ViogpuFindAdapter(
     VideoPortZeroMemory(ext->Shared, sizeof(*ext->Shared));
     ext->SharedEnabled = TRUE;
     ext->SharedCursorEnabled = TRUE;
+    ext->Tuning = ViogpuReadTuning();
     KeInitializeTimer(ext->HoldOffTimer);
     KeInitializeDpc(ext->HoldOffDpc, ViogpuHoldOffDpc, ext);
     ext->TimerReady = TRUE;
@@ -2713,7 +2804,10 @@ ViogpuStartIO(
         }
         /* The IOCTL is buffered: *in and *out are the same memory. */
         control = *in;
-        ViogpuFlushControl(ext, &control, out);
+        if (!ViogpuFlushControl(ext, &control, out)) {
+            status = ERROR_ACCESS_DENIED;
+            break;
+        }
         information = sizeof(*out);
         status = NO_ERROR;
         break;
@@ -2824,6 +2918,10 @@ ViogpuStartIO(
         if (RequestPacket->InputBufferLength < sizeof(*probe) ||
             RequestPacket->OutputBufferLength < sizeof(*probe)) {
             status = ERROR_INSUFFICIENT_BUFFER;
+            break;
+        }
+        if (!ext->Tuning) {
+            status = ERROR_ACCESS_DENIED;
             break;
         }
         /* Buffered: the input is also the output. */

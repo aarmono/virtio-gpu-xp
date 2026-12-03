@@ -1085,6 +1085,7 @@ main(
     ULONG shared = VIOGPU_HOLDOFF_KEEP;
     VIOGPU_FLUSH_STATS original;
     BOOL restoreHoldOff = FALSE;
+    BOOL refused = FALSE;
 
     ZeroMemory(b, sizeof(*b));
     if (argc > 1 && lstrcmpiA(argv[1], "latency") == 0) {
@@ -1179,21 +1180,29 @@ main(
             restoreHoldOff = holdOff != VIOGPU_HOLDOFF_KEEP || burstMax != VIOGPU_HOLDOFF_KEEP ||
                              shared != VIOGPU_HOLDOFF_KEEP;
             g_shared = shared;
-            FlushControl(b, holdOff, burstMax, &now);
-            Report("FLUSH holdoff=%lu burst=%lu shared=%lu was=%lu/%lu/%lu\n", now.HoldOffMs,
-                   now.BurstMaxMs, now.Shared, original.HoldOffMs, original.BurstMaxMs, original.Shared);
+            if (FlushControl(b, holdOff, burstMax, &now)) {
+                Report("FLUSH holdoff=%lu burst=%lu shared=%lu was=%lu/%lu/%lu\n", now.HoldOffMs,
+                       now.BurstMaxMs, now.Shared, original.HoldOffMs, original.BurstMaxMs, original.Shared);
+            } else {
+                /* A free build without the tuning switch (viogpu_ioctl.h): run nothing. */
+                Report("ERROR flush settings refused: set AllowTuning (DESIGN.md section 6.3)\n");
+                refused = TRUE;
+                restoreHoldOff = FALSE;
+            }
         } else if (holdOff != VIOGPU_HOLDOFF_KEEP) {
             Report("FLUSH unavailable: hold-off %lu not set\n", holdOff);
         }
-        timeBeginPeriod(1);
-        /* A marker for the host to find the screen by, then a quiet screen. */
-        DrawMarker(b, IDLE_WORKLOAD, 0);
-        GdiFlush();
-        Sleep(5000);
-        for (id = 0; id < (int)LATENCY_COUNT; id++) {
-            RunLatency(b, id, g_latency[id].paced ? trials * 5 : trials);
+        if (!refused) {
+            timeBeginPeriod(1);
+            /* A marker for the host to find the screen by, then a quiet screen. */
+            DrawMarker(b, IDLE_WORKLOAD, 0);
+            GdiFlush();
+            Sleep(5000);
+            for (id = 0; id < (int)LATENCY_COUNT; id++) {
+                RunLatency(b, id, g_latency[id].paced ? trials * 5 : trials);
+            }
+            timeEndPeriod(1);
         }
-        timeEndPeriod(1);
         if (restoreHoldOff) {
             g_shared = original.Shared;
             FlushControl(b, original.HoldOffMs, original.BurstMaxMs, &original);

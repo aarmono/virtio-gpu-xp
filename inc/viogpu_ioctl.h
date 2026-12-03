@@ -70,8 +70,23 @@ typedef struct _VIOGPU_PREFERRED_MODE {
 #define VIOGPU_ESCAPE_GET_PREFERRED_MODE    0x00011001
 
 /*
+ * Measurement controls. Any process can send these escapes, so a free build
+ * only lets them change the driver's settings (or run the probe below) when
+ * this value is 1, as a REG_DWORD; it is read once at boot. Checked builds
+ * always do. Without it, reading the settings and counters still works and
+ * a change is refused as a whole. DESIGN.md section 6.3.
+ *
+ *     reg add HKLM\SYSTEM\CurrentControlSet\Services\viogpu\Parameters
+ *         /v AllowTuning /t REG_DWORD /d 1 /f
+ */
+#define VIOGPU_TUNING_KEY       L"viogpu\\Parameters"   /* under Services */
+#define VIOGPU_TUNING_VALUE     L"AllowTuning"
+
+/*
  * Flush hold-off (DESIGN.md section 8): read the flush counters and
- * optionally change the hold-off, for measurements.
+ * optionally change the hold-off, for measurements. A change fails with
+ * ERROR_ACCESS_DENIED, leaving every setting as it was, unless tuning is
+ * allowed (above).
  * Input: VIOGPU_FLUSH_CONTROL. Output: VIOGPU_FLUSH_STATS.
  */
 #define IOCTL_VIOGPU_FLUSH_CONTROL      VIOGPU_CTL_CODE(5)
@@ -101,6 +116,7 @@ typedef struct _VIOGPU_FLUSH_STATS {
     ULONG CursorMoves;  /* MOVE_CURSOR commands the display driver sent itself */
     ULONG CursorLeft;   /* moves it left for the miniport, the queue being busy */
     ULONG CursorSends;  /* cursor commands the miniport sent */
+    ULONG Tuning;       /* 1 if the controls may change settings (above) */
 } VIOGPU_FLUSH_STATS;
 
 /* The same for user mode, through ExtEscape, with the same two structures. */
@@ -246,7 +262,8 @@ typedef struct _VIOGPU_VIDEO_MEMORY {
  * read the state and optionally switch the SSE2 routines off or on, or
  * change the smallest blit they are used for, so that measurements can
  * compare both in one boot. ExtEscape with VIOGPU_SIMD_CONTROL in and
- * VIOGPU_SIMD_STATE out; returns a positive value on success.
+ * VIOGPU_SIMD_STATE out; returns a positive value on success. A change
+ * fails unless tuning is allowed (VIOGPU_TUNING_VALUE); reading does not.
  */
 #define VIOGPU_ESCAPE_SIMD_CONTROL          0x00011004
 
@@ -272,7 +289,9 @@ typedef struct _VIOGPU_SIMD_STATE {
  * miniport. ExtEscape with VIOGPU_ESCAPE_PROBE and a VIOGPU_PROBE in and out;
  * the display driver passes it on as IOCTL_VIOGPU_PROBE. Each side reads the
  * time stamp counter as the call passes, and the miniport runs Count
- * iterations of Test between its two readings.
+ * iterations of Test between its two readings. Refused with
+ * ERROR_ACCESS_DENIED unless tuning is allowed (VIOGPU_TUNING_VALUE): a long
+ * loop holds up the miniport's other requests.
  */
 #define IOCTL_VIOGPU_PROBE              VIOGPU_CTL_CODE(9)
 #define VIOGPU_ESCAPE_PROBE                 0x00011006
