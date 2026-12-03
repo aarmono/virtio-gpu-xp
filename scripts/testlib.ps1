@@ -85,10 +85,23 @@ function Start-TestVm {
         # boot's disk overlay) alive when the guest powers off, which a
         # hibernate test needs: 'system_reset' then 'cont' boots it again.
         [string]$ExtraArgs = '',
-        [ValidateSet('whpx', 'tcg')][string]$Accel = 'whpx'
+        [ValidateSet('whpx', 'tcg')][string]$Accel = 'whpx',
+        # The display device. qxl and std are for comparing other drivers
+        # (scripts\bench.ps1); the cursor trace is only kept for virtio.
+        [ValidateSet('virtio', 'qxl', 'std')][string]$Vga = 'virtio',
+        # Another guest disk, such as vm\xp-bench.qcow2.
+        [string]$Disk = (Join-Path $script:TestRoot 'vm\xp.qcow2'),
+        # More files for the USB stick.
+        [string[]]$ShareFiles = @(),
+        # Write the guest's COM1 to this file.
+        [string]$SerialFile,
+        # Serve the screen over VNC on 127.0.0.1, display number N (port 5900+N).
+        [int]$VncDisplay = -1,
+        # Options for -display, such as 'zoom-to-fit=off' for gtk.
+        [string]$DisplayOptions
     )
 
-    $disk = Join-Path $script:TestRoot 'vm\xp.qcow2'
+    $disk = $Disk
     if (-not (Test-Path $disk)) { throw "No guest disk at $disk. Create and install it with scripts\vm.ps1." }
     if (Get-TestQemuProcess) { throw 'QEMU is already running; Stop-TestVm first.' }
 
@@ -99,26 +112,39 @@ function Start-TestVm {
                       "display\obj${Config}_wxp_x86\i386\viogpud.dll",
                       "tools\drvinst\obj${Config}_wxp_x86\i386\drvinst.exe",
                       "tools\viogpusvc\obj${Config}_wxp_x86\i386\viogpusvc.exe",
-                      "tools\ddtest\obj${Config}_wxp_x86\i386\ddtest.exe") {
+                      "tools\ddtest\obj${Config}_wxp_x86\i386\ddtest.exe",
+                      "tools\gfxbench\obj${Config}_wxp_x86\i386\gfxbench.exe") {
         $source = Join-Path $script:TestRoot $file
         if (-not (Test-Path $source)) { throw "$file is missing. Run build.cmd $Config first." }
         Copy-Item $source $share -Force
     }
+    foreach ($source in $ShareFiles) {
+        if (-not (Test-Path $source)) { throw "$source is missing." }
+        Copy-Item $source $share -Force
+    }
     Remove-Item (Join-Path $script:TestDir 'debug.log'), (Join-Path $script:TestDir 'trace.log') -ErrorAction SilentlyContinue
 
+    $device = switch ($Vga) {
+        'virtio' { '-vga none -device virtio-vga' }
+        'qxl'    { '-vga none -device qxl-vga' }
+        'std'    { '-vga std' }
+    }
     $arguments = @(
         # qemu64 advertises AMD SVM, which WHPX on an Intel host cannot provide.
         "-machine pc -accel $Accel -cpu qemu64,-svm -m 1024",
         "-drive file=$disk,if=ide,index=0,media=disk",
         '-usb -device usb-tablet -nic user,model=rtl8139 -rtc base=localtime',
-        '-vga none -device virtio-vga',
+        $device,
         "-drive if=none,id=share,file=fat:$share,format=raw,readonly=on -device usb-storage,drive=share",
         "-debugcon file:$script:TestDir\debug.log",
-        "-trace virtio_gpu_update_cursor -D $script:TestDir\trace.log",
-        "-display $Display",
+        "-display $Display$(if ($DisplayOptions) { ",$DisplayOptions" })",
         "-monitor tcp:127.0.0.1:$script:TestMonitorPort,server,nowait",
         "-qmp tcp:127.0.0.1:$script:TestQmpPort,server,nowait"
-    ) -join ' '
+    )
+    if ($Vga -eq 'virtio') { $arguments += "-trace virtio_gpu_update_cursor -D $script:TestDir\trace.log" }
+    if ($SerialFile) { $arguments += "-serial file:$SerialFile" }
+    if ($VncDisplay -ge 0) { $arguments += "-vnc 127.0.0.1:$VncDisplay" }
+    $arguments = $arguments -join ' '
     if (-not $Persist) { $arguments = "-snapshot $arguments" }
     if ($ExtraArgs) { $arguments = "$arguments $ExtraArgs" }
 
@@ -131,6 +157,9 @@ function Start-TestVm {
 function Stop-TestVm {
     <# Kill QEMU. With the default -snapshot boot nothing is lost. #>
     Get-TestQemuProcess | Stop-Process -Force
+    # QEMU can take a few seconds to go after the kill; wait so the next boot can start.
+    $deadline = (Get-Date).AddSeconds(30)
+    while ((Get-TestQemuProcess) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
 }
 
 function Send-Key {
@@ -249,8 +278,12 @@ function Update-Driver {
         For a guest that already has the driver: reinstall it from E:, accept
         the unsigned-driver prompt, and reboot. Call once the desktop is up;
         returns about three and a half minutes later with the desktop up again.
+        -CommandLine installs another driver on a device whose wizard is not
+        up, for example a VESA driver on std VGA.
     #>
-    Invoke-GuestRun 'e:\drvinst.exe'
+    param([string]$CommandLine = 'e:\drvinst.exe')
+
+    Invoke-GuestRun $CommandLine
     Start-Sleep 25
     Send-Key 'alt-c'            # Continue Anyway
     Start-Sleep 40
@@ -264,15 +297,18 @@ function Install-Driver {
     <#
         For a guest on the stock VGA driver: XP's Found New Hardware wizard is
         up and blocks the USB stick from mounting, so dismiss it first, then
-        install as Update-Driver does.
+        install as Update-Driver does. -CommandLine installs another driver,
+        for example 'e:\drvinst.exe e:\qxl.inf PCI\VEN_1B36&DEV_0100'.
     #>
+    param([string]$CommandLine = 'e:\drvinst.exe')
+
     Send-Key 'meta_l-r'         # give Alt+Tab something to switch away from
     Start-Sleep 3
     Send-Key 'alt-tab'
     Start-Sleep 2
     Send-Key 'esc'              # cancels the wizard; the Run box stays open
     Start-Sleep 30
-    Send-Text 'e:\drvinst.exe'
+    Send-Text $CommandLine
     Send-Key 'ret'
     Start-Sleep 20
     Send-Key 'alt-c'

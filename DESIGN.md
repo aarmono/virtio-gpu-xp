@@ -261,7 +261,7 @@ All of this runs under one spin lock, using preallocated request and response bu
 | 600 blits of 320×240 from memory | 1.42 s, 1.59 s | 0.97 s, 1.00 s | 603 → 63 |
 | 600 full-screen DirectDraw locks (with a balloon up, section 9.5) | 9.6 s, 9.2 s | 6.6 s, 6.4 s | 4,219 → 424 |
 
-The blit row is also the cost: an application drawing faster than the tick rate has most of its frames merged before the host sees them. Not measured: a guest under hardware virtualization, where the user intends to run this, and interactive latency.
+The blit row is also the cost: an application drawing faster than the tick rate has most of its frames merged before the host sees them. Under hardware virtualization and in a local QEMU window, [BENCHMARKS.md](BENCHMARKS.md) measured each hooked GDI call at about 5 ms in the guest with the guest clock at 1 ms ticks (about 0.8 ms at the default tick), which makes repaints far slower than with QXL or std VGA; the flush path is the first suspect.
 
 **Tuning and limits.** `VIOGPU_FLUSH_HOLDOFF_MS` in the miniport sets the default; 0 turns the hold-off off. `IOCTL_VIOGPU_FLUSH_CONTROL` (section 6.3) changes it at run time and returns the counters; any process can reach it through `ExtEscape`, which is acceptable for measuring but should be reviewed before release. A device reset leaves a running timer alone: it fires, finds nothing pending and clears its flag. The timer is never cancelled, on the assumption that the miniport is not unloaded while the system runs.
 
