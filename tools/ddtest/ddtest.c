@@ -40,6 +40,12 @@
  * colour key and checks, pixel by pixel, the composite region the host reads
  * while one is shown (DESIGN.md 12.6), then times frames through an overlay.
  *
+ * "ddtest flip" takes the screen in exclusive mode and flips a primary
+ * chain, checking that the host reads the front buffer after each flip,
+ * that vertical-sync flips are paced by the faked blank, and the timing
+ * calls; then it flips YUY2, UYVY and YV12 overlay chains and checks the
+ * composite region after each flip (DESIGN.md 12.7).
+ *
  * "ddtest source" shows a screen-sized video-memory surface by moving the
  * miniport's transfer source to it, then moves it back (DESIGN.md 12.4).
  */
@@ -1914,6 +1920,481 @@ Overlay(
     return 0;
 }
 
+/* ---- "ddtest flip": flipping chains and the timing calls (DESIGN.md 12.7) ---- */
+
+#define FLIP_MAX_BUFFERS    3
+#define FLIP_TIMED_VSYNC    120
+#define FLIP_TIMED_NOVSYNC  300
+#define FLIP_TIMED_INTERVAL 60
+#define FLIP_VBLANK_WAITS   60
+#define FLIP_SCANLINES      2000
+
+#ifndef DDERR_WASSTILLDRAWING
+#define DDERR_WASSTILLDRAWING MAKE_DDHRESULT(540)
+#endif
+#ifndef DDERR_VERTICALBLANKINPROGRESS
+#define DDERR_VERTICALBLANKINPROGRESS MAKE_DDHRESULT(537)
+#endif
+
+static const DWORD g_flipColors[FLIP_MAX_BUFFERS] = { 0x00C02020, 0x0020C020, 0x002020C0 };
+
+static void
+PumpMessages(
+    void
+    )
+{
+    MSG msg;
+
+    while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) {
+        TranslateMessage(&msg);
+        DispatchMessageA(&msg);
+    }
+}
+
+/* The miniport's transfer source, or ~0 if the escape fails. */
+static ULONG
+HostSource(
+    void
+    )
+{
+    VIOGPU_FLUSH_STATS stats;
+
+    return FlushControl(VIOGPU_HOLDOFF_KEEP, 0, &stats) ? stats.SourceOffset : 0xFFFFFFFF;
+}
+
+/* Where a surface's memory is, through a read-only lock; NULL if it cannot be locked. */
+static BYTE *
+SurfaceBits(
+    LPDIRECTDRAWSURFACE7 surface
+    )
+{
+    DDSURFACEDESC2 desc;
+
+    ZeroMemory(&desc, sizeof(desc));
+    desc.dwSize = sizeof(desc);
+    if (FAILED(IDirectDrawSurface7_Lock(surface, NULL, &desc,
+                                        DDLOCK_WAIT | DDLOCK_READONLY | DDLOCK_SURFACEMEMORYPTR, NULL))) {
+        return NULL;
+    }
+    IDirectDrawSurface7_Unlock(surface, NULL);
+    return (BYTE *)desc.lpSurface;
+}
+
+/* Fill a surface of the primary's format with one colour, or with colour bars. */
+static BOOL
+FillSurface(
+    LPDIRECTDRAWSURFACE7 surface,
+    DWORD width,
+    DWORD height,
+    DWORD color,
+    BOOL bars
+    )
+{
+    static const DWORD barColors[] = { 0x00FFFFFF, 0x00FFFF00, 0x0000FFFF, 0x0000FF00,
+                                       0x00FF00FF, 0x00FF0000, 0x000000FF, 0x00000000 };
+    LONG pitch;
+    BYTE *bits = LockAll(surface, &pitch);
+    DWORD x;
+    DWORD y;
+
+    if (bits == NULL) {
+        return FALSE;
+    }
+    for (y = 0; y < height; y++) {
+        DWORD *row = (DWORD *)(bits + y * pitch);
+
+        for (x = 0; x < width; x++) {
+            row[x] = bars ? barColors[x * 8 / width] ^ ((y / 64) & 1 ? 0x00404040 : 0) : color;
+        }
+    }
+    IDirectDrawSurface7_Unlock(surface, NULL);
+    return TRUE;
+}
+
+/* A flipping chain's surfaces from the front: each back buffer is attached to the one before. */
+static int
+GetChain(
+    LPDIRECTDRAWSURFACE7 front,
+    int count,
+    LPDIRECTDRAWSURFACE7 *chain
+    )
+{
+    DDSCAPS2 caps;
+    int i;
+
+    chain[0] = front;
+    for (i = 1; i < count; i++) {
+        ZeroMemory(&caps, sizeof(caps));
+        caps.dwCaps = i == 1 ? DDSCAPS_BACKBUFFER : DDSCAPS_FLIP;
+        if (FAILED(IDirectDrawSurface7_GetAttachedSurface(chain[i - 1], &caps, &chain[i]))) {
+            return i;
+        }
+        IDirectDrawSurface7_Release(chain[i]);     /* the chain holds them; no extra references */
+    }
+    return count;
+}
+
+/* Time count flips with the given flags; returns the milliseconds and notes the rate. */
+static void
+TimeFlips(
+    LPDIRECTDRAWSURFACE7 front,
+    const char *name,
+    int count,
+    DWORD flags
+    )
+{
+    VIOGPU_FLUSH_STATS before;
+    VIOGPU_FLUSH_STATS after;
+    DWORD ms;
+    HRESULT hr = DD_OK;
+    int i;
+
+    FlushControl(VIOGPU_HOLDOFF_KEEP, 4000, &before);
+    ms = GetTickCount();
+    for (i = 0; i < count; i++) {
+        hr = IDirectDrawSurface7_Flip(front, NULL, DDFLIP_WAIT | flags);
+        if (FAILED(hr)) {
+            break;
+        }
+    }
+    ms = GetTickCount() - ms;
+    FlushControl(VIOGPU_HOLDOFF_KEEP, ms, &after);
+    YuvNote("  %-26s %d flips in %lu ms (%lu.%lu a second), %lu submits%s\n", name, i, ms,
+            ms ? i * 1000 / ms : 0, ms ? (i * 10000 / ms) % 10 : 0, after.Submits - before.Submits,
+            FAILED(hr) ? ", stopped by an error" : "");
+}
+
+/*
+ * The primary chain in exclusive mode: after each flip the host must read
+ * the front surface's memory and that memory must hold what was drawn into
+ * the buffer that came to the front; a flip with vertical sync is pending
+ * until the faked blank and blocks writes to the buffer it left; flip rates
+ * with sync, without and every other blank; the timing calls; a host
+ * screenshot of a back buffer on the screen; and GDI's buffer shown again
+ * after FlipToGDISurface and after leaving exclusive mode.
+ */
+static void
+FlipPrimary(
+    LPDIRECTDRAW7 dd
+    )
+{
+    LPDIRECTDRAWSURFACE7 front = NULL;
+    LPDIRECTDRAWSURFACE7 chain[FLIP_MAX_BUFFERS];
+    DDSURFACEDESC2 desc;
+    HWND hwnd;
+    BYTE *base;
+    BYTE *bits;
+    BYTE *oldFront;
+    DWORD width;
+    DWORD height;
+    DWORD ms;
+    DWORD line;
+    DWORD maxLine = 0;
+    BOOL inBlank;
+    ULONG source = 0xFFFFFFFF;
+    HRESULT hr;
+    int buffers;
+    int wrong = 0;
+    int blank = 0;
+    int i;
+    int k;
+
+    hwnd = CreateWindowExA(WS_EX_TOPMOST, "STATIC", "ddtest flip", WS_POPUP | WS_VISIBLE, 0, 0,
+                           GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN),
+                           NULL, NULL, GetModuleHandleA(NULL), NULL);
+    hr = IDirectDraw7_SetCooperativeLevel(dd, hwnd, DDSCL_EXCLUSIVE | DDSCL_FULLSCREEN);
+    if (FAILED(hr)) {
+        YuvNote("flip: exclusive mode refused: 0x%08lx\n", hr);
+        DestroyWindow(hwnd);
+        return;
+    }
+    PumpMessages();
+
+    /* Triple buffering if the heap holds it, else double. */
+    for (buffers = FLIP_MAX_BUFFERS; buffers >= 2 && front == NULL; buffers--) {
+        ZeroMemory(&desc, sizeof(desc));
+        desc.dwSize = sizeof(desc);
+        desc.dwFlags = DDSD_CAPS | DDSD_BACKBUFFERCOUNT;
+        desc.ddsCaps.dwCaps = DDSCAPS_PRIMARYSURFACE | DDSCAPS_FLIP | DDSCAPS_COMPLEX | DDSCAPS_VIDEOMEMORY;
+        desc.dwBackBufferCount = buffers - 1;
+        hr = IDirectDraw7_CreateSurface(dd, &desc, &front, NULL);
+        if (FAILED(hr)) {
+            YuvNote("flip: primary chain of %d refused: 0x%08lx\n", buffers, hr);
+            front = NULL;
+        }
+    }
+    buffers++;
+    if (front == NULL) {
+        goto Done;
+    }
+    buffers = GetChain(front, buffers, chain);
+    ZeroMemory(&desc, sizeof(desc));
+    desc.dwSize = sizeof(desc);
+    IDirectDrawSurface7_GetSurfaceDesc(front, &desc);
+    width = desc.dwWidth;
+    height = desc.dwHeight;
+
+    /* Before any flip the front is GDI's buffer, at the start of video memory. */
+    base = SurfaceBits(front);
+    YuvNote("flip: primary chain of %d, %lux%lu; source before flipping 0x%lx\n", buffers, width,
+            height, HostSource());
+    for (i = 0; i < buffers; i++) {
+        bits = SurfaceBits(chain[i]);
+        YuvNote("  buffer %d: %s, offset 0x%lx\n", i, SurfacePlace(chain[i]),
+                bits != NULL && base != NULL ? (ULONG)(bits - base) : 0xFFFFFFFF);
+        FillSurface(chain[i], width, height, g_flipColors[i], FALSE);
+    }
+
+    /* Rotation: after k flips the front has the memory first drawn as buffer k mod n. */
+    for (k = 1; k <= 2 * buffers; k++) {
+        hr = IDirectDrawSurface7_Flip(front, NULL, DDFLIP_WAIT);
+        bits = SurfaceBits(front);
+        source = HostSource();
+        if (FAILED(hr) || bits == NULL || base == NULL || source != (ULONG)(bits - base) ||
+            *(DWORD *)bits != g_flipColors[k % buffers]) {
+            wrong++;
+            YuvNote("  flip %d: 0x%08lx, front at 0x%lx holds %06lx, host reads 0x%lx\n", k, hr,
+                    bits != NULL && base != NULL ? (ULONG)(bits - base) : 0xFFFFFFFF,
+                    bits != NULL ? *(DWORD *)bits & 0x00FFFFFF : 0, source);
+        }
+    }
+    YuvNote("  %d flips: %d with the host not on the front buffer or the wrong memory there\n",
+            2 * buffers, wrong);
+
+    /* Pacing: a flip just after a blank ends is pending for most of a frame. */
+    oldFront = SurfaceBits(front);
+    IDirectDraw7_WaitForVerticalBlank(dd, DDWAITVB_BLOCKEND, NULL);
+    hr = IDirectDrawSurface7_Flip(front, NULL, DDFLIP_WAIT);
+    {
+        HRESULT status = IDirectDrawSurface7_GetFlipStatus(front, DDGFS_ISFLIPDONE);
+        HRESULT lock = E_FAIL;
+        HRESULT fill = E_FAIL;
+        HRESULT later;
+        DDBLTFX fx;
+        int left = -1;
+
+        /* Which surface has the memory just left. */
+        for (i = 1; i < buffers; i++) {
+            if (SurfaceBits(chain[i]) == oldFront) {
+                left = i;
+            }
+        }
+        if (left > 0) {
+            ZeroMemory(&desc, sizeof(desc));
+            desc.dwSize = sizeof(desc);
+            lock = IDirectDrawSurface7_Lock(chain[left], NULL, &desc,
+                                            DDLOCK_DONOTWAIT | DDLOCK_WRITEONLY | DDLOCK_SURFACEMEMORYPTR,
+                                            NULL);
+            if (SUCCEEDED(lock)) {
+                IDirectDrawSurface7_Unlock(chain[left], NULL);
+            }
+            ZeroMemory(&fx, sizeof(fx));
+            fx.dwSize = sizeof(fx);
+            fx.dwFillColor = g_flipColors[0];
+            fill = IDirectDrawSurface7_Blt(chain[left], NULL, NULL, NULL,
+                                           DDBLT_COLORFILL | DDBLT_DONOTWAIT, &fx);
+        }
+        Sleep(40);
+        later = IDirectDrawSurface7_GetFlipStatus(front, DDGFS_ISFLIPDONE);
+        YuvNote("  pacing: flip 0x%08lx; at once: flip status %s, lock of buffer %d %s, fill %s; "
+                "40 ms later: flip status %s\n", hr,
+                status == DDERR_WASSTILLDRAWING ? "pending" : (status == DD_OK ? "done" : "error"),
+                left, lock == DDERR_WASSTILLDRAWING ? "refused" : (SUCCEEDED(lock) ? "allowed" : "error"),
+                fill == DDERR_WASSTILLDRAWING ? "refused" : (SUCCEEDED(fill) ? "allowed" : "error"),
+                later == DD_OK ? "done" : "pending or error");
+    }
+
+    TimeFlips(front, "vertical sync", FLIP_TIMED_VSYNC, 0);
+    TimeFlips(front, "no vertical sync", FLIP_TIMED_NOVSYNC, DDFLIP_NOVSYNC);
+    TimeFlips(front, "every other blank", FLIP_TIMED_INTERVAL, DDFLIP_INTERVAL2);
+
+    /* The timing calls. */
+    ms = GetTickCount();
+    for (i = 0; i < FLIP_VBLANK_WAITS; i++) {
+        IDirectDraw7_WaitForVerticalBlank(dd, DDWAITVB_BLOCKBEGIN, NULL);
+    }
+    ms = GetTickCount() - ms;
+    IDirectDraw7_WaitForVerticalBlank(dd, DDWAITVB_BLOCKBEGIN, NULL);
+    IDirectDraw7_GetVerticalBlankStatus(dd, &inBlank);
+    for (i = 0; i < FLIP_SCANLINES; i++) {
+        hr = IDirectDraw7_GetScanLine(dd, &line);
+        if (hr == DDERR_VERTICALBLANKINPROGRESS) {
+            blank++;
+        } else if (SUCCEEDED(hr) && line > maxLine) {
+            maxLine = line;
+        }
+    }
+    YuvNote("  timing: %d waits for the blank in %lu ms; in the blank right after one: %s; "
+            "%d of %d scan-line reads in the blank, highest line %lu\n", FLIP_VBLANK_WAITS, ms,
+            inBlank ? "yes" : "no", blank, FLIP_SCANLINES, maxLine);
+
+    /* Colour bars in a back buffer, flipped to the front for the host to show. */
+    FillSurface(chain[1], width, height, 0, TRUE);
+    IDirectDrawSurface7_Flip(front, NULL, DDFLIP_WAIT);
+    bits = SurfaceBits(front);
+    Report("%s", g_yuvReport);
+    g_yuvReport[0] = '\0';
+    Report("flip: colour bars at offset 0x%lx, host reads 0x%lx; take a screenshot\n",
+           bits != NULL && base != NULL ? (ULONG)(bits - base) : 0xFFFFFFFF, HostSource());
+    Sleep(PATHS_PAUSE_MS);
+
+    hr = IDirectDraw7_FlipToGDISurface(dd);
+    bits = SurfaceBits(front);
+    YuvNote("  FlipToGDISurface 0x%08lx: front at 0x%lx, host reads 0x%lx\n", hr,
+            bits != NULL && base != NULL ? (ULONG)(bits - base) : 0xFFFFFFFF, HostSource());
+
+    /*
+     * Flip away from GDI's buffer again, ending on a back buffer, then
+     * release the chain and leave exclusive mode without flipping back.
+     */
+    for (k = 0; k < 3; k++) {
+        hr = IDirectDrawSurface7_Flip(front, NULL, DDFLIP_WAIT);
+        bits = SurfaceBits(front);
+        source = HostSource();
+        YuvNote("  flip after it 0x%08lx: front at 0x%lx holds %06lx, host reads 0x%lx\n", hr,
+                bits != NULL && base != NULL ? (ULONG)(bits - base) : 0xFFFFFFFF,
+                bits != NULL ? *(DWORD *)bits & 0x00FFFFFF : 0, source);
+    }
+    IDirectDrawSurface7_Release(front);
+
+Done:
+    hr = IDirectDraw7_SetCooperativeLevel(dd, NULL, DDSCL_NORMAL);
+    YuvNote("  host read 0x%lx before the chain was released; after leaving exclusive mode "
+            "(0x%08lx) 0x%lx\n", source, hr, HostSource());
+    DestroyWindow(hwnd);
+    PumpMessages();
+}
+
+/*
+ * An overlay flipping chain of three for each format: every buffer holds the
+ * pattern at another phase, and after each flip the composite region must
+ * hold the buffer that came to the front. Then a new frame drawn into the
+ * back buffer and flipped in, and the overlay flip rate.
+ */
+static void
+FlipOverlay(
+    LPDIRECTDRAW7 dd,
+    LPDIRECTDRAWSURFACE7 primary
+    )
+{
+    static const DWORD formats[] = { FOURCC_YUY2, FOURCC_UYVY, FOURCC_YV12 };
+    LPDIRECTDRAWSURFACE7 chain[FLIP_MAX_BUFFERS];
+    VIOGPU_VIDEO_MEMORY layout;
+    DDSURFACEDESC2 screen;
+    DDSURFACEDESC2 desc;
+    OVERLAY_TEST t;
+    RECT whole = { 0, 0, YUV_WIDTH, YUV_HEIGHT };
+    RECT stretch;
+    char name[40];
+    HRESULT hr;
+    int buffers;
+    int f;
+    int i;
+    int k;
+
+    ZeroMemory(&screen, sizeof(screen));
+    screen.dwSize = sizeof(screen);
+    IDirectDrawSurface7_GetSurfaceDesc(primary, &screen);
+    if (screen.dwWidth < OVERLAY_LEFT + 1080 + OVERLAY_MARGIN ||
+        screen.dwHeight < OVERLAY_TOP + 720 + OVERLAY_MARGIN ||
+        !GetVideoMemory(&layout) || layout.CompositeBytes == 0) {
+        YuvNote("flip: overlay chains need 1920x1080 and a composite region; skipped\n");
+        return;
+    }
+    ZeroMemory(&t, sizeof(t));
+    t.primary = primary;
+    t.compositeOffset = layout.CompositeOffset;
+    SetRect(&stretch, OVERLAY_LEFT, OVERLAY_TOP, OVERLAY_LEFT + 1080, OVERLAY_TOP + 720);
+    SetRect(&t.stage, OVERLAY_LEFT - OVERLAY_MARGIN, OVERLAY_TOP - OVERLAY_MARGIN,
+            stretch.right + OVERLAY_MARGIN, stretch.bottom + OVERLAY_MARGIN);
+
+    for (f = 0; f < 3; f++) {
+        t.fourCC = formats[f];
+        ZeroMemory(&desc, sizeof(desc));
+        desc.dwSize = sizeof(desc);
+        desc.dwFlags = DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT | DDSD_PIXELFORMAT | DDSD_BACKBUFFERCOUNT;
+        desc.dwWidth = YUV_WIDTH;
+        desc.dwHeight = YUV_HEIGHT;
+        desc.dwBackBufferCount = FLIP_MAX_BUFFERS - 1;
+        desc.ddsCaps.dwCaps = DDSCAPS_OVERLAY | DDSCAPS_FLIP | DDSCAPS_COMPLEX | DDSCAPS_VIDEOMEMORY;
+        desc.ddpfPixelFormat.dwSize = sizeof(DDPIXELFORMAT);
+        desc.ddpfPixelFormat.dwFlags = DDPF_FOURCC;
+        desc.ddpfPixelFormat.dwFourCC = t.fourCC;
+        t.surface = NULL;
+        hr = IDirectDraw7_CreateSurface(dd, &desc, &t.surface, NULL);
+        if (FAILED(hr)) {
+            YuvNote("%.4s: no overlay chain: 0x%08lx\n", (const char *)&t.fourCC, hr);
+            continue;
+        }
+        buffers = GetChain(t.surface, FLIP_MAX_BUFFERS, chain);
+        YuvNote("%.4s: overlay chain of %d in %s\n", (const char *)&t.fourCC, buffers,
+                SurfacePlace(t.surface));
+        for (i = 0; i < buffers; i++) {
+            g_yuvPhase = 40 * i;
+            FillYuv(chain[i], t.fourCC);
+        }
+        if (!PaintStage(&t)) {
+            YuvNote("  cannot paint the stage\n");
+            IDirectDrawSurface7_Release(t.surface);
+            continue;
+        }
+
+        g_yuvPhase = 0;
+        OverlayShow(&t, "shown, buffer 0", &whole, &stretch, TRUE);
+        for (k = 1; k <= buffers + 1; k++) {
+            hr = IDirectDrawSurface7_Flip(t.surface, NULL, DDFLIP_WAIT);
+            g_yuvPhase = 40 * (k % buffers);
+            wsprintfA(name, "flip %d (0x%08lx)", k, hr);
+            OverlayNoteCheck(&t, name);
+        }
+
+        /* A new frame, the way a player makes one: drawn into the back buffer, then flipped in. */
+        g_yuvPhase = 120;
+        FillYuv(chain[1], t.fourCC);
+        hr = IDirectDrawSurface7_Flip(t.surface, NULL, DDFLIP_WAIT);
+        wsprintfA(name, "new frame flipped in (0x%08lx)", hr);
+        OverlayNoteCheck(&t, name);
+
+        if (f == 0) {
+            TimeFlips(t.surface, "overlay, vertical sync", FLIP_TIMED_VSYNC, 0);
+            TimeFlips(t.surface, "overlay, no vertical sync", FLIP_TIMED_NOVSYNC, DDFLIP_NOVSYNC);
+        }
+        IDirectDrawSurface7_UpdateOverlay(t.surface, NULL, primary, NULL, DDOVER_HIDE, NULL);
+        IDirectDrawSurface7_Release(t.surface);
+    }
+}
+
+static int
+Flip(
+    LPDIRECTDRAW7 dd
+    )
+{
+    LPDIRECTDRAWSURFACE7 primary = NULL;
+    DDSURFACEDESC2 desc;
+    HRESULT hr;
+
+    InitClamp();
+    g_yuvReport[0] = '\0';
+    FlipPrimary(dd);
+
+    ZeroMemory(&desc, sizeof(desc));
+    desc.dwSize = sizeof(desc);
+    desc.dwFlags = DDSD_CAPS;
+    desc.ddsCaps.dwCaps = DDSCAPS_PRIMARYSURFACE;
+    hr = IDirectDraw7_CreateSurface(dd, &desc, &primary, NULL);
+    if (FAILED(hr)) {
+        YuvNote("flip: no primary for the overlay chains: 0x%08lx\n", hr);
+    } else {
+        FlipOverlay(dd, primary);
+        IDirectDrawSurface7_Release(primary);
+    }
+
+    RedrawWindow(NULL, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+    Report("%s", g_yuvReport);
+    Report("flip: done\n");
+    return 0;
+}
+
 /* ---- "ddtest source": the transfer-source offset (DESIGN.md 12.10 item 4) --- */
 
 static BOOL
@@ -2057,6 +2538,7 @@ main(
     BOOL yuvMode = argc > 1 && lstrcmpiA(argv[1], "yuv") == 0;
     BOOL simdMode = argc > 1 && lstrcmpiA(argv[1], "simd") == 0;
     BOOL overlayMode = argc > 1 && lstrcmpiA(argv[1], "overlay") == 0;
+    BOOL flipMode = argc > 1 && lstrcmpiA(argv[1], "flip") == 0;
     BOOL burst = argc > 1 && lstrcmpiA(argv[1], "burst") == 0;
     BOOL paths = argc > 1 && lstrcmpiA(argv[1], "paths") == 0;
     DWORD started;
@@ -2078,6 +2560,18 @@ main(
     }
 
     ReportCaps(dd);
+
+    /* Flip sets its own cooperative levels and creates its own primaries. */
+    if (flipMode) {
+        int result = Flip(dd);
+
+        Sleep(60000);
+        IDirectDraw7_Release(dd);
+        if (g_log != NULL) {
+            fclose(g_log);
+        }
+        return result;
+    }
 
     hr = IDirectDraw7_SetCooperativeLevel(dd, NULL, DDSCL_NORMAL);
     if (FAILED(hr)) {

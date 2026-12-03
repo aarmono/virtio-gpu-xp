@@ -25,6 +25,11 @@
  * A YUV surface can also be shown as an overlay with a destination colour
  * key (12.9 step 5). The host is pointed at a composite region that every
  * flush rebuilds from the primary and the converted video (12.6).
+ *
+ * Primary and overlay flipping chains flip by pointing the host, or the
+ * overlay, at the new front buffer; nothing is copied (12.9 step 6). The
+ * vertical blank, the scan line and the flip status are faked from the
+ * performance counter as a 60 Hz display would show them (12.7).
  */
 
 #include "driver.h"
@@ -46,6 +51,9 @@
 #define VIOGPU_DDERR_INVALIDRECT        0x88760096
 #define VIOGPU_DDERR_NOOVERLAYHW        0x88760104
 #define VIOGPU_DDERR_OUTOFCAPS          0x88760168
+#define VIOGPU_DDERR_CURRENTLYNOTAVAIL  0x88760028
+#define VIOGPU_DDERR_VERTICALBLANKINPROGRESS 0x88760219
+#define VIOGPU_DDERR_WASSTILLDRAWING    0x8876021C
 
 #define VIOGPU_RGB_MASK 0x00FFFFFF      /* the X byte of X8R8G8B8 is not compared */
 
@@ -239,14 +247,52 @@ bIsPrimary(
     return lpSurface != NULL && (lpSurface->ddsCaps.dwCaps & DDSCAPS_PRIMARYSURFACE) != 0;
 }
 
-/* The surface the shown overlay comes from. */
+/*
+ * A surface's offset in video memory, or ~0 for one in system memory, whose
+ * fpVidMem is a user-mode address that could equal an offset.
+ */
+static ULONG
+ulVidMemOffset(
+    PDD_SURFACE_LOCAL lpSurface
+    )
+{
+    if ((lpSurface->ddsCaps.dwCaps & DDSCAPS_SYSTEMMEMORY) != 0) {
+        return 0xFFFFFFFF;
+    }
+    return (ULONG)lpSurface->lpGbl->fpVidMem;
+}
+
+/*
+ * The surface whose memory the shown overlay comes from. Surfaces are told
+ * apart by memory, not by their DirectDraw structures, because a flip
+ * exchanges memory between the surfaces of a chain: after one, the front
+ * surface has the memory that is shown and a back surface the memory that was.
+ */
 static BOOL
 bIsOverlay(
     PPDEV ppdev,
     PDD_SURFACE_LOCAL lpSurface
     )
 {
-    return ppdev->bOverlay && lpSurface != NULL && (PVOID)lpSurface->lpGbl == ppdev->pvOverlay;
+    return ppdev->bOverlay && lpSurface != NULL &&
+           (lpSurface->ddsCaps.dwCaps & DDSCAPS_OVERLAY) != 0 &&
+           ulVidMemOffset(lpSurface) == ppdev->ulOverlayOffset;
+}
+
+/*
+ * A surface the host shows (or composites from): the primary, or, after a
+ * flip of the primary chain, whichever surface has the memory shown.
+ */
+static BOOL
+bIsVisible(
+    PPDEV ppdev,
+    PDD_SURFACE_LOCAL lpSurface
+    )
+{
+    return bIsPrimary(lpSurface) ||
+           (lpSurface != NULL && ppdev->ulPrimaryOffset != 0 &&
+            (lpSurface->ddsCaps.dwCaps & DDSCAPS_OVERLAY) == 0 &&
+            ulVidMemOffset(lpSurface) == ppdev->ulPrimaryOffset);
 }
 
 static ULONG
@@ -325,6 +371,137 @@ bYuvLayout(
     return TRUE;
 }
 
+/* ---- Faked vertical blank and flip pacing (DESIGN.md 12.7) --------------- */
+
+/*
+ * virtio-gpu has no refresh to report, so the driver pretends: frames of
+ * llFrame performance-counter units start at llVblankBase, each showing
+ * cyScreen lines and then a blank of about 4% (1,080 visible lines in 1,125,
+ * as in a 1080p signal). The timing calls answer from it, and flips are paced
+ * by it, so that applications which wait for vertical sync or flip as fast as
+ * the display allows run at the refresh rate instead of flat out.
+ */
+#define VBLANK_DEFAULT_HZ 60
+
+static VOID
+vInitVblank(
+    PPDEV ppdev
+    )
+{
+    LONGLONG llFreq = 0;
+    ULONG ulHz = ppdev->ulRefresh >= 24 && ppdev->ulRefresh <= 240 ? ppdev->ulRefresh
+                                                                    : VBLANK_DEFAULT_HZ;
+
+    EngQueryPerformanceFrequency(&llFreq);
+    ppdev->cyTotal = (ULONG)ppdev->cyScreen + max((ULONG)ppdev->cyScreen / 24, 1);
+    ppdev->llFrame = llFreq / ulHz;
+    ppdev->llActive = ppdev->llFrame * ppdev->cyScreen / ppdev->cyTotal;
+    EngQueryPerformanceCounter(&ppdev->llVblankBase);
+    LOG(("vblank: counter %I64d Hz, %u Hz refresh, frame %I64d, active %I64d, %u lines\n",
+         llFreq, ulHz, ppdev->llFrame, ppdev->llActive, ppdev->cyTotal));
+}
+
+/* The counter now, and how far into its frame that is. */
+static LONGLONG
+llFramePosition(
+    PPDEV ppdev,
+    LONGLONG *pllNow
+    )
+{
+    LONGLONG llNow;
+    LONGLONG llSince;
+
+    EngQueryPerformanceCounter(&llNow);
+    *pllNow = llNow;
+    llSince = llNow - ppdev->llVblankBase;
+    if (ppdev->llFrame <= 0 || llSince < 0) {
+        return 0;
+    }
+    return llSince % ppdev->llFrame;
+}
+
+static BOOL
+bInVblank(
+    PPDEV ppdev
+    )
+{
+    LONGLONG llNow;
+
+    return ppdev->llFrame > 0 && llFramePosition(ppdev, &llNow) >= ppdev->llActive;
+}
+
+/* Spin until the counter reaches llTarget, but never for more than two frames. */
+static VOID
+vWaitUntil(
+    PPDEV ppdev,
+    LONGLONG llTarget
+    )
+{
+    LONGLONG llStart;
+    LONGLONG llNow;
+
+    EngQueryPerformanceCounter(&llStart);
+    if (llTarget - llStart > 2 * ppdev->llFrame) {
+        llTarget = llStart + 2 * ppdev->llFrame;
+    }
+    for (llNow = llStart; llNow < llTarget; EngQueryPerformanceCounter(&llNow)) {
+        _mm_pause();
+    }
+}
+
+/*
+ * When a flip made now is done: at the start of the next blank, or of the
+ * nth with DDFLIP_INTERVALn, as hardware latches a new front buffer there.
+ */
+static LONGLONG
+llFlipDue(
+    PPDEV ppdev,
+    DWORD dwFlags
+    )
+{
+    ULONG ulInterval = (dwFlags & 0x0F000000) >> 24;    /* DDFLIP_INTERVAL2..4; 0 means 1 */
+    LONGLONG llNow;
+    LONGLONG llPos = llFramePosition(ppdev, &llNow);
+    LONGLONG llDue = llNow - llPos + ppdev->llActive;
+
+    if (llPos >= ppdev->llActive) {
+        llDue += ppdev->llFrame;
+    }
+    if (ulInterval > 1) {
+        llDue += (ulInterval - 1) * ppdev->llFrame;
+    }
+    return llDue;
+}
+
+/* Whether the chain's last flip is still waiting for its blank. */
+static BOOL
+bFlipPending(
+    PFLIPWAIT pWait
+    )
+{
+    LONGLONG llNow;
+
+    if (!pWait->bPending) {
+        return FALSE;
+    }
+    EngQueryPerformanceCounter(&llNow);
+    if (llNow >= pWait->llDue) {
+        pWait->bPending = FALSE;
+    }
+    return pWait->bPending;
+}
+
+/* Whether the memory at ulOffset was just flipped away from and may still be on the screen. */
+static BOOL
+bFlipBusy(
+    PPDEV ppdev,
+    ULONG ulOffset
+    )
+{
+    return (ppdev->FlipPrimary.ulFrom == ulOffset && bFlipPending(&ppdev->FlipPrimary)) ||
+           (ppdev->FlipOverlay.ulFrom == ulOffset && bFlipPending(&ppdev->FlipOverlay));
+}
+
 /* Map video memory into, or out of, the process using DirectDraw. */
 static DWORD APIENTRY
 DdMapMemory(
@@ -369,8 +546,18 @@ DdLock(
     PPDEV ppdev = (PPDEV)lpLock->lpDD->dhpdev;
     RECTL rcl;
 
+    /*
+     * A buffer a vertical-sync flip has just left is still on the screen
+     * until the next blank; DirectDraw retries the lock if told to wait.
+     */
+    if (lpLock->lpDDSurface != NULL && (lpLock->dwFlags & DDLOCK_READONLY) == 0 &&
+        bFlipBusy(ppdev, ulVidMemOffset(lpLock->lpDDSurface))) {
+        lpLock->ddRVal = VIOGPU_DDERR_WASSTILLDRAWING;
+        return DDHAL_DRIVER_HANDLED;
+    }
+
     /* Off-screen surfaces are not seen by the host, so their locks flush nothing. */
-    if (bIsPrimary(lpLock->lpDDSurface) && (lpLock->dwFlags & DDLOCK_READONLY) == 0) {
+    if (bIsVisible(ppdev, lpLock->lpDDSurface) && (lpLock->dwFlags & DDLOCK_READONLY) == 0) {
         if (lpLock->bHasRect) {
             rcl = lpLock->rArea;
         } else {
@@ -428,7 +615,7 @@ DdUnlock(
 {
     PPDEV ppdev = (PPDEV)lpUnlock->lpDD->dhpdev;
 
-    if (bIsPrimary(lpUnlock->lpDDSurface) && ppdev->bDdLocked) {
+    if (bIsVisible(ppdev, lpUnlock->lpDDSurface) && ppdev->bDdLocked) {
         ppdev->bDdLocked = FALSE;
         vFlushRect(ppdev, &ppdev->rclDdLock);
     }
@@ -444,9 +631,10 @@ DdUnlock(
 /*
  * Video memory holds only what DdBlt and the overlay handle: surfaces in the
  * primary's format, and YUY2, UYVY and YV12 surfaces (YV12 with an even
- * height), off-screen or, when the overlay is available, as a single overlay
- * surface. Overlays in other formats and overlay flipping chains are
- * refused; anything else refused here lands in system memory.
+ * height), off-screen or, when the overlay is available, as an overlay
+ * surface or flipping chain. Overlays in other formats are refused; anything
+ * else refused here lands in system memory. Primary flipping chains are in
+ * the primary's format, so they pass the first test.
  */
 static DWORD APIENTRY
 DdCanCreateSurface(
@@ -473,7 +661,8 @@ DdCanCreateSurface(
     if (!FMT_IS_YUV(ulFormat) ||
         (bOverlay ? !ppdev->bOverlayCaps : (caps & DDSCAPS_OFFSCREENPLAIN) == 0) ||
         (caps & (DDSCAPS_PRIMARYSURFACE | DDSCAPS_TEXTURE | DDSCAPS_ZBUFFER |
-                 DDSCAPS_3DDEVICE | DDSCAPS_FLIP | DDSCAPS_COMPLEX)) != 0 ||
+                 DDSCAPS_3DDEVICE)) != 0 ||
+        (!bOverlay && (caps & (DDSCAPS_FLIP | DDSCAPS_COMPLEX)) != 0) ||
         (lpDesc->dwFlags & (DDSD_WIDTH | DDSD_HEIGHT)) != (DDSD_WIDTH | DDSD_HEIGHT) ||
         !bYuvLayout(ulFormat, lpDesc->dwWidth, lpDesc->dwHeight, &lPitch, &cjSize)) {
         if (bOverlay) {
@@ -1276,7 +1465,8 @@ vStretch(
  * all in the primary's format; YUV to RGB with stretching; and 1:1 copies
  * between surfaces of one YUV format.
  * On Windows 2000 and later DirectDraw sends one call per clip rectangle, so
- * IsClipped is always FALSE. A blit to the primary ends with one flush.
+ * IsClipped is always FALSE. A blit to the primary (or to the shown buffer
+ * of a flipped primary chain) ends with one flush.
  * The ROP arrives as its index alone, 0x00CC0000 for SRCCOPY's 0x00CC0020.
  */
 static DWORD APIENTRY
@@ -1301,6 +1491,10 @@ DdBlt(
     }
     if (!bRectInSurface(&rclDst, lpDst)) {
         lpBlt->ddRVal = VIOGPU_DDERR_INVALIDRECT;
+        return DDHAL_DRIVER_HANDLED;
+    }
+    if (bFlipBusy(ppdev, ulVidMemOffset(lpDst))) {
+        lpBlt->ddRVal = VIOGPU_DDERR_WASSTILLDRAWING;   /* still on the screen, as in DdLock */
         return DDHAL_DRIVER_HANDLED;
     }
 
@@ -1372,7 +1566,7 @@ DdBlt(
         }
     }
 
-    if (bIsPrimary(lpDst)) {
+    if (bIsVisible(ppdev, lpDst)) {
         vFlushRect(ppdev, &rclDst);
     } else if (bIsOverlay(ppdev, lpDst)) {
         vFlushRect(ppdev, &ppdev->rclOverlayDst);
@@ -1421,7 +1615,16 @@ bSetSource(
                               NULL, 0, &cjReturned) == 0;
 }
 
-/* Copy a rectangle of the primary into the composite region, if it is not empty. */
+/* What the host should read: the composite region with an overlay shown, else the shown primary buffer. */
+static BOOL
+bShowSource(
+    PPDEV ppdev
+    )
+{
+    return bSetSource(ppdev, ppdev->bOverlay ? ppdev->ulCompositeOffset : ppdev->ulPrimaryOffset);
+}
+
+/* Copy a rectangle of the shown primary buffer into the composite region, if it is not empty. */
 static VOID
 vCompositeCopy(
     PPDEV ppdev,
@@ -1441,7 +1644,8 @@ vCompositeCopy(
     rcl.top = top;
     rcl.right = right;
     rcl.bottom = bottom;
-    vCopy(pjComposite, ppdev->lDelta, &rcl, ppdev->pjScreen, ppdev->lDelta, &rcl, 4);
+    vCopy(pjComposite, ppdev->lDelta, &rcl, ppdev->pjScreen + ppdev->ulPrimaryOffset, ppdev->lDelta,
+          &rcl, 4);
 }
 
 /*
@@ -1459,6 +1663,7 @@ vOverlayComposite(
     )
 {
     PBYTE pjComposite = ppdev->pjScreen + ppdev->ulCompositeOffset;
+    PBYTE pjPrimary = ppdev->pjScreen + ppdev->ulPrimaryOffset;
     const RECTL *prclDst = &ppdev->rclOverlayDst;
     const RECTL *prclSrc = &ppdev->rclOverlaySrc;
     RECTL rclVideo;
@@ -1486,10 +1691,10 @@ vOverlayComposite(
                 bSimd && prclDst->right - prclDst->left >= prclSrc->right - prclSrc->left);
     if (ppdev->bOverlayKey) {
         if (bSimd) {
-            vCopyKeySse2(pjComposite, ppdev->lDelta, &rclVideo, ppdev->pjScreen, ppdev->lDelta,
+            vCopyKeySse2(pjComposite, ppdev->lDelta, &rclVideo, pjPrimary, ppdev->lDelta,
                          &rclVideo, ppdev->ulOverlayKey);
         } else {
-            vCopyKey(pjComposite, ppdev->lDelta, &rclVideo, ppdev->pjScreen, ppdev->lDelta,
+            vCopyKey(pjComposite, ppdev->lDelta, &rclVideo, pjPrimary, ppdev->lDelta,
                      &rclVideo, ppdev->ulOverlayKey);
         }
     }
@@ -1506,8 +1711,8 @@ vOverlayHide(
 {
     ppdev->bOverlay = FALSE;
     ppdev->bOverlayLocked = FALSE;
-    ppdev->pvOverlay = NULL;
-    if (!bSetSource(ppdev, 0)) {
+    ppdev->FlipOverlay.bPending = FALSE;
+    if (!bShowSource(ppdev)) {
         LOG(("dd overlay: setting the source back to the primary failed\n"));
     }
 }
@@ -1525,7 +1730,6 @@ vOverlayAssertMode(
         LOG(("dd overlay: cannot show the composite again; overlay hidden\n"));
         ppdev->bOverlay = FALSE;
         ppdev->bOverlayLocked = FALSE;
-        ppdev->pvOverlay = NULL;
     }
 }
 
@@ -1599,7 +1803,7 @@ DdUpdateOverlay(
     }
 
     ppdev->Overlay = surf;
-    ppdev->pvOverlay = lpSrc->lpGbl;
+    ppdev->ulOverlayOffset = ulVidMemOffset(lpSrc);
     ppdev->rclOverlaySrc = rclSrc;
     ppdev->rclOverlayDst = rclDst;
     ppdev->bOverlayKey = (dwFlags & (DDOVER_KEYDEST | DDOVER_KEYDESTOVERRIDE)) != 0;
@@ -1623,7 +1827,6 @@ DdUpdateOverlay(
         vOverlayComposite(ppdev, &rclScreen);
         if (!bSetSource(ppdev, ppdev->ulCompositeOffset)) {
             ppdev->bOverlay = FALSE;
-            ppdev->pvOverlay = NULL;
             LOG(("dd overlay refused: the miniport would not show the composite\n"));
             lpUpdate->ddRVal = VIOGPU_DDERR_GENERIC;
             return DDHAL_DRIVER_HANDLED;
@@ -1668,9 +1871,12 @@ DdSetOverlayPosition(
     return DDHAL_DRIVER_HANDLED;
 }
 
+static VOID vShowGdi(PPDEV ppdev);
+
 /*
- * A surface is going away: if it is the shown overlay, hide it first, since
- * its memory may be handed to another surface. DirectDraw frees the memory.
+ * A surface is going away: if its memory is shown, as the overlay or as the
+ * front of a flipped primary chain, stop showing it first, since the memory
+ * may be handed to another surface. DirectDraw frees the memory.
  */
 static DWORD APIENTRY
 DdDestroySurface(
@@ -1678,12 +1884,319 @@ DdDestroySurface(
     )
 {
     PPDEV ppdev = (PPDEV)lpDestroySurface->lpDD->dhpdev;
+    PDD_SURFACE_LOCAL lpSurface = lpDestroySurface->lpDDSurface;
 
-    if (bIsOverlay(ppdev, lpDestroySurface->lpDDSurface)) {
+    if (bIsOverlay(ppdev, lpSurface)) {
         LOG(("dd overlay surface destroyed while shown\n"));
         vOverlayHide(ppdev);
     }
+    if (ppdev->ulPrimaryOffset != 0 && (lpSurface->ddsCaps.dwCaps & DDSCAPS_OVERLAY) == 0 &&
+        ulVidMemOffset(lpSurface) == ppdev->ulPrimaryOffset) {
+        LOG(("dd flip: shown buffer destroyed; showing GDI's again\n"));
+        vShowGdi(ppdev);
+    }
+    if (ppdev->ulGdiFlippedFrom != 0 && ulVidMemOffset(lpSurface) == ppdev->ulGdiFlippedFrom) {
+        ppdev->ulGdiFlippedFrom = 0;        /* nothing to show again after FlipToGDISurface */
+    }
     return DDHAL_DRIVER_NOTHANDLED;
+}
+
+/* ---- Flipping (DESIGN.md 12.7) ------------------------------------------- */
+
+#if DBG
+static ULONG gcFlipLog;                 /* flips still to log; set where the chain's state changes */
+#define FLIP_LOG(n) (gcFlipLog = (n))
+#else
+#define FLIP_LOG(n)
+#endif
+
+/* Forget any flip, without telling the miniport: the caller is about to set the mode or reset it. */
+VOID
+vFlipReset(
+    PPDEV ppdev
+    )
+{
+    ppdev->ulPrimaryOffset = 0;
+    ppdev->ulGdiFlippedFrom = 0;
+    ppdev->FlipPrimary.bPending = FALSE;
+    ppdev->FlipOverlay.bPending = FALSE;
+}
+
+/* Show the primary buffer at ulOffset: point the host at it, or rebuild the composite region from it. */
+static BOOL
+bShowPrimary(
+    PPDEV ppdev,
+    ULONG ulOffset
+    )
+{
+    RECTL rclScreen;
+
+    ppdev->ulPrimaryOffset = ulOffset;
+    if (ppdev->bOverlay) {
+        rclScreen.left = 0;
+        rclScreen.top = 0;
+        rclScreen.right = ppdev->cxScreen;
+        rclScreen.bottom = ppdev->cyScreen;
+        vFlushRect(ppdev, &rclScreen);
+        return TRUE;
+    }
+    return bShowSource(ppdev);
+}
+
+/*
+ * Show GDI's buffer again: the primary chain is gone, its application left
+ * exclusive mode, or DirectDraw flipped to the GDI surface.
+ */
+static VOID
+vShowGdi(
+    PPDEV ppdev
+    )
+{
+    ppdev->ulGdiFlippedFrom = 0;
+    ppdev->FlipPrimary.bPending = FALSE;
+    if (ppdev->ulPrimaryOffset != 0 && !bShowPrimary(ppdev, 0)) {
+        LOG(("dd flip: setting the source back to the primary failed\n"));
+    }
+}
+
+/*
+ * Flip a primary or overlay chain: the host, or the overlay, is pointed at
+ * the target's memory, and DirectDraw then exchanges the surfaces' memory so
+ * that the front surface has it. Nothing is copied. A chain that is not
+ * shown (a hidden overlay, an off-screen chain) has nothing to change.
+ *
+ * Without DDFLIP_NOVSYNC the flip counts as done at the next faked blank:
+ * until then the chain cannot flip again and the buffer it left cannot be
+ * written, and DirectDraw retries if the caller waits. That holds a flipping
+ * application to the refresh rate, as hardware would.
+ */
+static DWORD APIENTRY
+DdFlip(
+    PDD_FLIPDATA lpFlip
+    )
+{
+    PPDEV ppdev = (PPDEV)lpFlip->lpDD->dhpdev;
+    PDD_SURFACE_LOCAL lpCurr = lpFlip->lpSurfCurr;
+    PDD_SURFACE_LOCAL lpTarg = lpFlip->lpSurfTarg;
+    BOOL bOverlayChain = (lpCurr->ddsCaps.dwCaps & DDSCAPS_OVERLAY) != 0;
+    PFLIPWAIT pWait = bOverlayChain ? &ppdev->FlipOverlay : &ppdev->FlipPrimary;
+    BOOL bVsync = (lpFlip->dwFlags & DDFLIP_NOVSYNC) == 0;
+    ULONG ulFrom = ulVidMemOffset(lpCurr);
+    ULONG ulTarg = ulVidMemOffset(lpTarg);
+    LONGLONG llDue;
+    DDSURF surf;
+
+    if (bVsync && bFlipPending(pWait)) {
+        lpFlip->ddRVal = VIOGPU_DDERR_WASSTILLDRAWING;
+        return DDHAL_DRIVER_HANDLED;
+    }
+
+    /*
+     * Hardware latches a flip at the first blank after it is asked for, so
+     * the time is taken now: the composite below can take longer than a
+     * frame under TCG, and counting from its end would cost a frame more.
+     */
+    llDue = llFlipDue(ppdev, lpFlip->dwFlags);
+#if DBG
+    if (gcFlipLog != 0) {
+        gcFlipLog--;
+        LOG(("dd flip: caps %x from %x to %x, flags %x, shown primary %x, overlay %x\n",
+             lpCurr->ddsCaps.dwCaps, ulFrom, ulTarg, lpFlip->dwFlags, ppdev->ulPrimaryOffset,
+             ppdev->bOverlay ? ppdev->ulOverlayOffset : 0xFFFFFFFF));
+    }
+#endif
+
+    if (bOverlayChain) {
+        if (bIsOverlay(ppdev, lpCurr)) {
+            if (!bGetSurface(ppdev, lpTarg, &surf) || surf.ulFormat != ppdev->Overlay.ulFormat ||
+                !bRectInSurface(&ppdev->rclOverlaySrc, lpTarg)) {
+                LOG(("dd flip refused: overlay target at %x\n", ulTarg));
+                lpFlip->ddRVal = VIOGPU_DDERR_GENERIC;
+                return DDHAL_DRIVER_HANDLED;
+            }
+            ppdev->Overlay = surf;
+            ppdev->ulOverlayOffset = ulTarg;
+            ppdev->bOverlayLocked = FALSE;
+            vFlushRect(ppdev, &ppdev->rclOverlayDst);     /* composites the new frame */
+        }
+    } else if (bIsVisible(ppdev, lpCurr)) {
+        /* The host steps through the buffer at the screen's stride, so the target must match it. */
+        if (!bGetSurface(ppdev, lpTarg, &surf) || surf.ulFormat != FMT_RGB32 ||
+            surf.cx != (ULONG)ppdev->cxScreen || surf.cy != (ULONG)ppdev->cyScreen ||
+            surf.lPitch != ppdev->lDelta || (ulTarg & 3) != 0) {
+            LOG(("dd flip refused: primary target at %x, %ux%u pitch %d\n", ulTarg,
+                 lpTarg->lpGbl->wWidth, lpTarg->lpGbl->wHeight, lpTarg->lpGbl->lPitch));
+            lpFlip->ddRVal = VIOGPU_DDERR_GENERIC;
+            return DDHAL_DRIVER_HANDLED;
+        }
+        ppdev->ulGdiFlippedFrom = 0;
+        if (!bShowPrimary(ppdev, ulTarg)) {
+            LOG(("dd flip refused: the miniport would not show %x\n", ulTarg));
+            ppdev->ulPrimaryOffset = ulFrom;
+            lpFlip->ddRVal = VIOGPU_DDERR_GENERIC;
+            return DDHAL_DRIVER_HANDLED;
+        }
+    }
+
+    pWait->ulFrom = ulFrom;
+    pWait->bPending = bVsync && ppdev->llFrame > 0;
+    pWait->llDue = llDue;
+    lpFlip->ddRVal = VIOGPU_DD_OK;
+    return DDHAL_DRIVER_HANDLED;
+}
+
+/* Whether the surface's chain may flip again (DDGFS_CANFLIP) or has finished its last flip. */
+static DWORD APIENTRY
+DdGetFlipStatus(
+    PDD_GETFLIPSTATUSDATA lpGetFlipStatus
+    )
+{
+    PPDEV ppdev = (PPDEV)lpGetFlipStatus->lpDD->dhpdev;
+    PFLIPWAIT pWait = (lpGetFlipStatus->lpDDSurface->ddsCaps.dwCaps & DDSCAPS_OVERLAY) != 0
+                          ? &ppdev->FlipOverlay : &ppdev->FlipPrimary;
+
+    lpGetFlipStatus->ddRVal = bFlipPending(pWait) ? VIOGPU_DDERR_WASSTILLDRAWING : VIOGPU_DD_OK;
+    return DDHAL_DRIVER_HANDLED;
+}
+
+/* Test for the faked blank, or wait for it to begin or end (spinning, as drivers for real hardware do). */
+static DWORD APIENTRY
+DdWaitForVerticalBlank(
+    PDD_WAITFORVERTICALBLANKDATA lpWait
+    )
+{
+    PPDEV ppdev = (PPDEV)lpWait->lpDD->dhpdev;
+    LONGLONG llNow;
+    LONGLONG llPos;
+
+    lpWait->ddRVal = VIOGPU_DD_OK;
+    if (ppdev->llFrame <= 0) {
+        lpWait->bIsInVB = FALSE;
+        return DDHAL_DRIVER_HANDLED;
+    }
+
+    llPos = llFramePosition(ppdev, &llNow);
+    switch (lpWait->dwFlags) {
+    case DDWAITVB_I_TESTVB:
+        lpWait->bIsInVB = llPos >= ppdev->llActive;
+        break;
+    case DDWAITVB_BLOCKBEGIN:
+        /* The next blank to begin: this frame's, or the next frame's if this one's has begun. */
+        vWaitUntil(ppdev, llNow - llPos + ppdev->llActive +
+                              (llPos >= ppdev->llActive ? ppdev->llFrame : 0));
+        break;
+    case DDWAITVB_BLOCKEND:
+        /* The end of this frame's blank, which is where the next frame begins. */
+        vWaitUntil(ppdev, llNow - llPos + ppdev->llFrame);
+        break;
+    default:
+        lpWait->ddRVal = VIOGPU_DDERR_UNSUPPORTED;     /* DDWAITVB_BLOCKBEGINEVENT */
+        break;
+    }
+    return DDHAL_DRIVER_HANDLED;
+}
+
+/* The faked beam position, or DDERR_VERTICALBLANKINPROGRESS during the blank. */
+static DWORD APIENTRY
+DdGetScanLine(
+    PDD_GETSCANLINEDATA lpGetScanLine
+    )
+{
+    PPDEV ppdev = (PPDEV)lpGetScanLine->lpDD->dhpdev;
+    LONGLONG llNow;
+    LONGLONG llPos;
+
+    lpGetScanLine->dwScanLine = 0;
+    lpGetScanLine->ddRVal = VIOGPU_DD_OK;
+    if (ppdev->llFrame > 0) {
+        llPos = llFramePosition(ppdev, &llNow);
+        if (llPos >= ppdev->llActive) {
+            lpGetScanLine->ddRVal = VIOGPU_DDERR_VERTICALBLANKINPROGRESS;
+        } else {
+            lpGetScanLine->dwScanLine = (DWORD)(llPos * ppdev->cyTotal / ppdev->llFrame);
+        }
+    }
+    return DDHAL_DRIVER_HANDLED;
+}
+
+/* Leaving exclusive mode: whatever the application last flipped to, GDI's buffer is shown again. */
+static DWORD APIENTRY
+DdSetExclusiveMode(
+    PDD_SETEXCLUSIVEMODEDATA lpSetExclusiveMode
+    )
+{
+    PPDEV ppdev = (PPDEV)lpSetExclusiveMode->lpDD->dhpdev;
+
+    LOG(("dd exclusive mode %s\n", lpSetExclusiveMode->dwEnterExcl ? "entered" : "left"));
+    FLIP_LOG(4);
+    if (!lpSetExclusiveMode->dwEnterExcl) {
+        vShowGdi(ppdev);
+    }
+    lpSetExclusiveMode->ddRVal = VIOGPU_DD_OK;
+    return DDHAL_DRIVER_HANDLED;
+}
+
+/*
+ * IDirectDraw::FlipToGDISurface. On XP DirectDraw does not flip the chain:
+ * it calls this with dwToGDI TRUE and leaves the front surface on its own
+ * memory, so the driver shows GDI's buffer and remembers which one it hid.
+ * The application's next Flip does not reach DdFlip either: DirectDraw calls
+ * this with FALSE instead, and the hidden buffer is shown again (observed
+ * with ddtest flip, DESIGN.md 12.7).
+ */
+static DWORD APIENTRY
+DdFlipToGDISurface(
+    PDD_FLIPTOGDISURFACEDATA lpFlipToGDISurface
+    )
+{
+    PPDEV ppdev = (PPDEV)lpFlipToGDISurface->lpDD->dhpdev;
+
+    LOG(("dd flip to GDI surface: %u, shown buffer %x, hidden %x\n", lpFlipToGDISurface->dwToGDI,
+         ppdev->ulPrimaryOffset, ppdev->ulGdiFlippedFrom));
+    FLIP_LOG(4);
+    if (lpFlipToGDISurface->dwToGDI) {
+        ULONG ulHidden = ppdev->ulPrimaryOffset;
+
+        vShowGdi(ppdev);
+        ppdev->ulGdiFlippedFrom = ulHidden;
+    } else if (ppdev->ulGdiFlippedFrom != 0) {
+        ULONG ulHidden = ppdev->ulGdiFlippedFrom;
+
+        ppdev->ulGdiFlippedFrom = 0;
+        if (!bShowPrimary(ppdev, ulHidden)) {
+            LOG(("dd flip: cannot show %x again\n", ulHidden));
+            ppdev->ulPrimaryOffset = 0;
+        }
+    }
+    lpFlipToGDISurface->ddRVal = VIOGPU_DD_OK;
+    return DDHAL_DRIVER_HANDLED;
+}
+
+/* GUID_NTCallbacks from ddrawint.h, defined here: the header only declares it. */
+static const GUID gguidNTCallbacks =
+    { 0x6fe9ecde, 0xdf89, 0x11d1, { 0x9d, 0xb0, 0x00, 0x60, 0x08, 0x27, 0x71, 0xba } };
+
+/* The NT-only callbacks; every other query is answered "not available". */
+static DWORD APIENTRY
+DdGetDriverInfo(
+    PDD_GETDRIVERINFODATA lpGetDriverInfo
+    )
+{
+    lpGetDriverInfo->ddRVal = VIOGPU_DDERR_CURRENTLYNOTAVAIL;
+    if (memcmp(&lpGetDriverInfo->guidInfo, &gguidNTCallbacks, sizeof(GUID)) == 0) {
+        DD_NTCALLBACKS callbacks;
+
+        memset(&callbacks, 0, sizeof(callbacks));
+        callbacks.dwSize = sizeof(callbacks);
+        callbacks.dwFlags = DDHAL_NTCB32_SETEXCLUSIVEMODE | DDHAL_NTCB32_FLIPTOGDISURFACE;
+        callbacks.SetExclusiveMode = DdSetExclusiveMode;
+        callbacks.FlipToGDISurface = DdFlipToGDISurface;
+        lpGetDriverInfo->dwActualSize = sizeof(callbacks);
+        memcpy(lpGetDriverInfo->lpvData, &callbacks,
+               min(sizeof(callbacks), lpGetDriverInfo->dwExpectedSize));
+        lpGetDriverInfo->ddRVal = VIOGPU_DD_OK;
+    }
+    return DDHAL_DRIVER_HANDLED;
 }
 
 /* Mark the ROP in a DirectDraw ROP bit array. */
@@ -1755,23 +2268,29 @@ DrvGetDirectDrawInfo(
     pHalInfo->ddCaps.dwSize = sizeof(pHalInfo->ddCaps);
     pHalInfo->ddCaps.ddsCaps.dwCaps = DDSCAPS_PRIMARYSURFACE;
     if (bHeap) {
-        /* Only what DdBlt implements: a claimed capability cannot be handed back. */
+        /*
+         * Only what DdBlt implements: a claimed capability cannot be handed
+         * back. Flipping, with or without vertical sync and at an interval,
+         * and the faked scan line (12.7) need back buffers, so the heap too.
+         */
         pHalInfo->ddCaps.dwCaps = DDCAPS_BLT | DDCAPS_BLTCOLORFILL | DDCAPS_BLTSTRETCH |
-                                  DDCAPS_COLORKEY | DDCAPS_BLTFOURCC;
+                                  DDCAPS_COLORKEY | DDCAPS_BLTFOURCC | DDCAPS_READSCANLINE;
         pHalInfo->ddCaps.dwNumFourCCCodes = NUM_FOURCC;
-        pHalInfo->ddCaps.dwCaps2 = DDCAPS2_WIDESURFACES;
+        pHalInfo->ddCaps.dwCaps2 = DDCAPS2_WIDESURFACES | DDCAPS2_FLIPINTERVAL | DDCAPS2_FLIPNOVSYNC;
+        pHalInfo->GetDriverInfo = DdGetDriverInfo;
+        pHalInfo->dwFlags |= DDHALINFO_GETDRIVERINFOSET;
         pHalInfo->ddCaps.dwCKeyCaps = DDCKEYCAPS_SRCBLT;
         pHalInfo->ddCaps.dwFXCaps = DDFXCAPS_BLTSTRETCHX | DDFXCAPS_BLTSTRETCHXN |
                                     DDFXCAPS_BLTSTRETCHY | DDFXCAPS_BLTSTRETCHYN |
                                     DDFXCAPS_BLTSHRINKX | DDFXCAPS_BLTSHRINKXN |
                                     DDFXCAPS_BLTSHRINKY | DDFXCAPS_BLTSHRINKYN;
         vSetRop(pHalInfo->ddCaps.dwRops, SRCCOPY);
-        pHalInfo->ddCaps.ddsCaps.dwCaps |= DDSCAPS_OFFSCREENPLAIN;
+        pHalInfo->ddCaps.ddsCaps.dwCaps |= DDSCAPS_OFFSCREENPLAIN | DDSCAPS_FLIP;
     }
     if (bHeap && ppdev->bOverlayCaps) {
         /*
-         * One YUV overlay (12.6), any size and position, with a destination
-         * key or none. Scaling is nearest-neighbour, so any factor will do;
+         * One YUV overlay (12.6), a single surface or a flipping chain, any
+         * size and position, with a destination key or none. Scaling is nearest-neighbour, so any factor will do;
          * the limits only keep DirectDraw's own checks out of the way.
          */
         pHalInfo->ddCaps.dwCaps |= DDCAPS_OVERLAY | DDCAPS_OVERLAYFOURCC | DDCAPS_OVERLAYSTRETCH;
@@ -1810,19 +2329,27 @@ DrvEnableDirectDraw(
     if (ppdev->ulHeapBytes != 0) {
         pCallBacks->CanCreateSurface = DdCanCreateSurface;
         pCallBacks->CreateSurface = DdCreateSurface;
-        pCallBacks->dwFlags |= DDHAL_CB32_CANCREATESURFACE | DDHAL_CB32_CREATESURFACE;
+        pCallBacks->WaitForVerticalBlank = DdWaitForVerticalBlank;
+        pCallBacks->GetScanLine = DdGetScanLine;
+        pCallBacks->dwFlags |= DDHAL_CB32_CANCREATESURFACE | DDHAL_CB32_CREATESURFACE |
+                               DDHAL_CB32_WAITFORVERTICALBLANK | DDHAL_CB32_GETSCANLINE;
 
         pSurfaceCallBacks->Blt = DdBlt;
         pSurfaceCallBacks->GetBltStatus = DdGetBltStatus;
-        pSurfaceCallBacks->dwFlags |= DDHAL_SURFCB32_BLT | DDHAL_SURFCB32_GETBLTSTATUS;
+        pSurfaceCallBacks->Flip = DdFlip;
+        pSurfaceCallBacks->GetFlipStatus = DdGetFlipStatus;
+        pSurfaceCallBacks->DestroySurface = DdDestroySurface;
+        pSurfaceCallBacks->dwFlags |= DDHAL_SURFCB32_BLT | DDHAL_SURFCB32_GETBLTSTATUS |
+                                      DDHAL_SURFCB32_FLIP | DDHAL_SURFCB32_GETFLIPSTATUS |
+                                      DDHAL_SURFCB32_DESTROYSURFACE;
+        vInitVblank(ppdev);
+        FLIP_LOG(4);
     }
     if (ppdev->ulHeapBytes != 0 && ppdev->bOverlayCaps) {
         pSurfaceCallBacks->UpdateOverlay = DdUpdateOverlay;
         pSurfaceCallBacks->SetOverlayPosition = DdSetOverlayPosition;
-        pSurfaceCallBacks->DestroySurface = DdDestroySurface;
         pSurfaceCallBacks->dwFlags |= DDHAL_SURFCB32_UPDATEOVERLAY |
-                                      DDHAL_SURFCB32_SETOVERLAYPOSITION |
-                                      DDHAL_SURFCB32_DESTROYSURFACE;
+                                      DDHAL_SURFCB32_SETOVERLAYPOSITION;
     }
     return TRUE;
 }
@@ -1839,7 +2366,7 @@ DrvDisableDirectDraw(
     ppdev->bDdLocked = FALSE;
     ppdev->bOverlay = FALSE;
     ppdev->bOverlayLocked = FALSE;
-    ppdev->pvOverlay = NULL;
+    vFlipReset(ppdev);
 
     /* Whatever DirectDraw had the host showing, it is the primary again (12.4). */
     EngDeviceIoControl(ppdev->hDriver, IOCTL_VIOGPU_SET_SOURCE, &ulOffset, sizeof(ulOffset),

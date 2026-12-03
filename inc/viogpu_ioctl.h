@@ -90,6 +90,7 @@ typedef struct _VIOGPU_FLUSH_STATS {
     ULONG Submits;      /* batches put on the control queue (one kick each) */
     ULONG Rects;        /* rectangles in those batches */
     ULONG TimerFires;   /* hold-off timer expiries */
+    ULONG SourceOffset; /* where the host reads the screen from (DESIGN.md 12.4), for ddtest flip */
 } VIOGPU_FLUSH_STATS;
 
 /* The same for user mode, through ExtEscape, with the same two structures. */

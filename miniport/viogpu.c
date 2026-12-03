@@ -1053,6 +1053,7 @@ ViogpuFlushControl(
     Stats->Submits = Ext->FlushSubmits;
     Stats->Rects = Ext->FlushRects;
     Stats->TimerFires = Ext->FlushTimerFires;
+    Stats->SourceOffset = Ext->SourceOffset;
     VideoPortReleaseSpinLock(Ext, Ext->Lock, irql);
 
     ViogpuLog(("flush control: note %u, hold-off %u ms, %u requests, %u submits, %u rects, %u timer\n",

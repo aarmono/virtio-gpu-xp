@@ -28,6 +28,17 @@ typedef struct _DDSURF {
     ULONG cy;
 } DDSURF;
 
+/*
+ * A vertical-sync flip counts as done at the next faked vertical blank (or
+ * the nth, for DDFLIP_INTERVALn); until then the buffer it left may not be
+ * written and the chain may not flip again (ddraw.c, DESIGN.md 12.7).
+ */
+typedef struct _FLIPWAIT {
+    BOOL bPending;
+    ULONG ulFrom;                       /* video-memory offset of the buffer flipped away from */
+    LONGLONG llDue;                     /* performance counter at which the flip is done */
+} FLIPWAIT, *PFLIPWAIT;
+
 typedef struct _PDEV {
     HANDLE hDriver;             /* miniport handle for EngDeviceIoControl */
     HDEV hdevEng;
@@ -54,13 +65,31 @@ typedef struct _PDEV {
      */
     BOOL bOverlayCaps;          /* heap and a composite region that holds this mode */
     BOOL bOverlay;              /* an overlay is shown */
-    PVOID pvOverlay;            /* its DD_SURFACE_GLOBAL, only compared, never read */
+    ULONG ulOverlayOffset;      /* video-memory offset of the buffer it shows (flips move it) */
     DDSURF Overlay;
     RECTL rclOverlaySrc;
     RECTL rclOverlayDst;        /* in screen coordinates, may reach off the screen */
     BOOL bOverlayKey;           /* video only where the primary has ulOverlayKey */
     ULONG ulOverlayKey;
     BOOL bOverlayLocked;        /* locked for writing since the last unlock */
+
+    /*
+     * Flipping (DESIGN.md 12.7). ulPrimaryOffset is the video-memory offset
+     * of the primary buffer that is shown: 0 (GDI's) unless a full-screen
+     * application has flipped to a back buffer. The host reads it, or the
+     * composite region built from it while an overlay is shown.
+     */
+    ULONG ulPrimaryOffset;
+    ULONG ulGdiFlippedFrom;     /* the buffer FlipToGDISurface hid, shown again when DirectDraw flips back; 0 if none */
+    FLIPWAIT FlipPrimary;       /* the last flip of the primary chain */
+    FLIPWAIT FlipOverlay;       /* the last flip of the overlay chain */
+
+    /* The faked display refresh, in performance-counter units; llFrame 0 if there is no counter. */
+    ULONG ulRefresh;            /* Hz, from the mode */
+    LONGLONG llVblankBase;      /* a frame starts here and every llFrame after */
+    LONGLONG llFrame;
+    LONGLONG llActive;          /* the part of a frame before the blank */
+    ULONG cyTotal;              /* scan lines in a frame, blank included */
 
     PBYTE pjCursor;             /* miniport's 64x64 BGRA cursor buffer, or NULL */
     BOOL bHwCursor;             /* the current pointer shape is on the host */
@@ -95,6 +124,7 @@ VOID vDisableSimd(PPDEV ppdev);
 VOID vSimdControl(PPDEV ppdev, const VIOGPU_SIMD_CONTROL *pControl, VIOGPU_SIMD_STATE *pState);
 VOID vOverlayComposite(PPDEV ppdev, const RECTL *prcl);
 VOID vOverlayAssertMode(PPDEV ppdev);
+VOID vFlipReset(PPDEV ppdev);
 
 /* draw.c */
 #define FLUSH_HOOKS (HOOK_BITBLT | HOOK_COPYBITS | HOOK_STRETCHBLT | HOOK_STRETCHBLTROP | \

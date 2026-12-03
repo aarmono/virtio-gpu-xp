@@ -260,6 +260,7 @@ DrvEnablePDEV(
     ppdev->cxScreen = mode.VisScreenWidth;
     ppdev->cyScreen = mode.VisScreenHeight;
     ppdev->lDelta = mode.ScreenStride;
+    ppdev->ulRefresh = mode.Frequency;
 
     ppdev->hpalDefault = EngCreatePalette(PAL_BITFIELDS, 0, NULL,
                                           mode.RedMask, mode.GreenMask, mode.BlueMask);
@@ -514,6 +515,7 @@ DrvEnableSurface(
             ppdev->ulCompositeOffset <= ppdev->ulVramBytes &&
             ppdev->ulCompositeBytes <= ppdev->ulVramBytes - ppdev->ulCompositeOffset;
         ppdev->bOverlay = FALSE;
+        vFlipReset(ppdev);
         LOG(("video memory %u bytes, heap %u bytes at %x, composite %u bytes at %x, overlay %s\n",
              ppdev->ulVramBytes, ppdev->ulHeapBytes, ppdev->ulHeapOffset, ppdev->ulCompositeBytes,
              ppdev->ulCompositeOffset, ppdev->bOverlayCaps ? "available" : "not available"));
@@ -568,6 +570,7 @@ DrvDisableSurface(
     ppdev->pjCursor = NULL;
     ppdev->bHwCursor = FALSE;
     ppdev->bOverlay = FALSE;            /* the composite region goes with the mapping */
+    vFlipReset(ppdev);
 
     if (ppdev->pjScreen != NULL) {
         videoMemory.RequestedVirtualAddress = ppdev->pjScreen;
@@ -589,8 +592,12 @@ DrvAssertMode(
     LOG(("assert mode %d\n", bEnable));
 
     if (!bEnable) {
-        /* Hand the display back (full-screen text, another PDEV taking over). */
+        /*
+         * Hand the display back (full-screen text, another PDEV taking over).
+         * The mode set on the way back shows GDI's buffer, so forget any flip.
+         */
         ppdev->bDirty = FALSE;
+        vFlipReset(ppdev);
         return EngDeviceIoControl(ppdev->hDriver, IOCTL_VIDEO_RESET_DEVICE,
                                   NULL, 0, NULL, 0, &cjReturned) == 0;
     }
