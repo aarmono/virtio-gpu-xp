@@ -8,6 +8,7 @@ INCLUDES=..\..\inc
 
 TARGETLIBS=$(SDK_LIB_PATH)\ddraw.lib \
            $(SDK_LIB_PATH)\gdi32.lib \
-           $(SDK_LIB_PATH)\user32.lib
+           $(SDK_LIB_PATH)\user32.lib \
+           $(SDK_LIB_PATH)\winmm.lib
 
 SOURCES=ddtest.c

@@ -528,6 +528,13 @@ DrvEnableSurface(
         ppdev->pjCursor = NULL;
     }
 
+    /* Without the shared slots every flush is an IOCTL, as with an older miniport. */
+    if (EngDeviceIoControl(ppdev->hDriver, IOCTL_VIOGPU_GET_FLUSH_SHARED, NULL, 0,
+                           &ppdev->pShared, sizeof(ppdev->pShared), &cjReturned) != 0 ||
+        cjReturned < sizeof(ppdev->pShared)) {
+        ppdev->pShared = NULL;
+    }
+
     /*
      * A device-managed surface whose bits GDI may also touch directly: every
      * drawing call is hooked so the driver sees what changed, and each hook
@@ -568,6 +575,7 @@ DrvDisableSurface(
     }
     ppdev->bDirty = FALSE;
     ppdev->pjCursor = NULL;
+    ppdev->pShared = NULL;
     ppdev->bHwCursor = FALSE;
     ppdev->bOverlay = FALSE;            /* the composite region goes with the mapping */
     vFlipReset(ppdev);

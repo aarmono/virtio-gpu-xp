@@ -83,12 +83,15 @@ typedef struct _VIOGPU_FLUSH_CONTROL {
     ULONG HoldOffMs;    /* 0 turns the hold-off off; VIOGPU_HOLDOFF_KEEP only reads */
     ULONG Note;         /* written to the debug log with the counters */
     ULONG BurstMaxMs;   /* longest hold-off during a burst; at or below HoldOffMs keeps it fixed; KEEP leaves it */
+    ULONG Shared;       /* 1 lets the display driver use the shared slots (below), 0 stops it; KEEP leaves it */
 } VIOGPU_FLUSH_CONTROL;
 
 typedef struct _VIOGPU_FLUSH_STATS {
     ULONG HoldOffMs;    /* in effect after this call */
     ULONG BurstMaxMs;   /* in effect after this call */
-    ULONG Requests;     /* IOCTL_VIOGPU_FLUSH calls with a non-empty rectangle */
+    ULONG Shared;       /* in effect after this call */
+    ULONG SharedRequests; /* rectangles the display driver left in the shared slots */
+    ULONG Requests;     /* rectangles sent: IOCTL_VIOGPU_FLUSH calls and SharedRequests */
     ULONG Submits;      /* batches put on the control queue (one kick each) */
     ULONG Rects;        /* rectangles in those batches */
     ULONG TimerFires;   /* hold-off timer expiries */
@@ -97,6 +100,44 @@ typedef struct _VIOGPU_FLUSH_STATS {
 
 /* The same for user mode, through ExtEscape, with the same two structures. */
 #define VIOGPU_ESCAPE_FLUSH_CONTROL         0x00011002
+
+/*
+ * Shared flush slots (DESIGN.md section 8). Each IOCTL costs far more than
+ * the drawing it reports under a hypervisor, so while the miniport has a
+ * batch in flight or a hold-off running it arms these slots, and the display
+ * driver merges its rectangle into one with a compare-exchange instead of
+ * calling IOCTL_VIOGPU_FLUSH. The miniport collects them when its timer or a
+ * completion comes, and disarms them once it is idle with nothing waiting.
+ *
+ * A slot is one 64-bit word: VIOGPU_SLOT_ARMED, and a rectangle of four
+ * 15-bit coordinates, all zero when empty. Only the miniport arms and
+ * disarms; the display driver only writes a slot that is armed, so a slot
+ * that is not armed is always 0. Output: PVOID, the kernel address of a
+ * VIOGPU_FLUSH_SHARED, which stays valid while the miniport is loaded.
+ */
+#define IOCTL_VIOGPU_GET_FLUSH_SHARED   VIOGPU_CTL_CODE(8)
+
+#define VIOGPU_SHARED_SLOTS     4
+#define VIOGPU_SLOT_ARMED       0x8000000000000000ULL
+#define VIOGPU_SLOT_COORD_MAX   0x7FFF
+
+typedef struct _VIOGPU_FLUSH_SHARED {
+    volatile LONGLONG Slot[VIOGPU_SHARED_SLOTS];
+    volatile LONG Requests;     /* rectangles the display driver merged into a slot */
+} VIOGPU_FLUSH_SHARED;
+
+#define VIOGPU_SLOT_PACK(l, t, r, b) \
+    ((ULONGLONG)(l) | ((ULONGLONG)(t) << 15) | ((ULONGLONG)(r) << 30) | ((ULONGLONG)(b) << 45))
+#define VIOGPU_SLOT_LEFT(s)     ((LONG)((ULONGLONG)(s) & 0x7FFF))
+#define VIOGPU_SLOT_TOP(s)      ((LONG)(((ULONGLONG)(s) >> 15) & 0x7FFF))
+#define VIOGPU_SLOT_RIGHT(s)    ((LONG)(((ULONGLONG)(s) >> 30) & 0x7FFF))
+#define VIOGPU_SLOT_BOTTOM(s)   ((LONG)(((ULONGLONG)(s) >> 45) & 0x7FFF))
+#define VIOGPU_SLOT_RECT_MASK   0x0FFFFFFFFFFFFFFFULL
+
+/* The compiler's cmpxchg8b, for both kernel components (and nothing else to import). */
+LONGLONG __cdecl _InterlockedCompareExchange64(LONGLONG volatile *Destination,
+                                               LONGLONG Exchange, LONGLONG Comparand);
+#pragma intrinsic(_InterlockedCompareExchange64)
 
 /*
  * Transfer source (DESIGN.md 12.4): the byte offset into video memory from

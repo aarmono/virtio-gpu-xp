@@ -8,7 +8,9 @@
  * There is no throttling here. The miniport keeps at most one flush in flight
  * and merges requests that arrive meanwhile, so the host round trip sets the
  * rate and nothing waits on a timer. (GDI's sync timer measured about 75 ms
- * in the XP SP3 test guest, too coarse to carry leftover rectangles.)
+ * in the XP SP3 test guest, too coarse to carry leftover rectangles.) While
+ * the miniport is busy anyway, a rectangle goes into a shared slot it will
+ * collect, which saves the IOCTL (DESIGN.md section 8).
  *
  * Every flush passes through vFlush, which is where an overlay is composited
  * (DESIGN.md 12.6).
@@ -33,6 +35,102 @@ ppdevPrimary(
         return NULL;
     }
     return (PPDEV)pso->dhpdev;
+}
+
+/* Merge-able waste in pixels, as the miniport's pending list (VIOGPU_MERGE_SLACK). */
+#define SHARED_MERGE_SLACK 4096
+
+/*
+ * Leave the rectangle in one of the miniport's shared slots instead of
+ * sending an IOCTL (DESIGN.md section 8). Works only while the miniport has
+ * them armed, which it does while a batch is in flight or the hold-off is
+ * running; FALSE means the caller has to send the IOCTL. The rectangle goes
+ * into the armed slot whose union with it wastes the fewest pixels, or an
+ * empty one if that waste is large. Called under GDI's device lock, so this
+ * is the only writer on this side; the miniport's DPC may change any slot at
+ * any moment, which the compare-exchange catches.
+ */
+static BOOL
+bFlushShared(
+    PPDEV ppdev,
+    const VIOGPU_RECT *prect
+    )
+{
+    VIOGPU_FLUSH_SHARED *pShared = ppdev->pShared;
+    LONG area = (prect->Right - prect->Left) * (prect->Bottom - prect->Top);
+    ULONG cTries;
+
+    if (pShared == NULL || prect->Right > VIOGPU_SLOT_COORD_MAX || prect->Bottom > VIOGPU_SLOT_COORD_MAX) {
+        return FALSE;
+    }
+
+    for (cTries = 0; cTries < 8; cTries++) {
+        LONGLONG allSlots[VIOGPU_SHARED_SLOTS];
+        ULONG iBest = VIOGPU_SHARED_SLOTS;
+        ULONG iEmpty = VIOGPU_SHARED_SLOTS;
+        LONG lBestWaste = 0;
+        ULONGLONG ullNew;
+        ULONG i;
+
+        for (i = 0; i < VIOGPU_SHARED_SLOTS; i++) {
+            ULONGLONG s;
+            LONG left;
+            LONG top;
+            LONG right;
+            LONG bottom;
+            LONG waste;
+
+            /* An atomic read: it only writes when the slot is 0, and then writes 0. */
+            allSlots[i] = _InterlockedCompareExchange64(&pShared->Slot[i], 0, 0);
+            s = (ULONGLONG)allSlots[i];
+            if (!(s & VIOGPU_SLOT_ARMED)) {
+                continue;
+            }
+            if ((s & VIOGPU_SLOT_RECT_MASK) == 0) {
+                if (iEmpty == VIOGPU_SHARED_SLOTS) {
+                    iEmpty = i;
+                }
+                continue;
+            }
+            left = min(prect->Left, VIOGPU_SLOT_LEFT(s));
+            top = min(prect->Top, VIOGPU_SLOT_TOP(s));
+            right = max(prect->Right, VIOGPU_SLOT_RIGHT(s));
+            bottom = max(prect->Bottom, VIOGPU_SLOT_BOTTOM(s));
+            waste = (right - left) * (bottom - top) - area -
+                    (VIOGPU_SLOT_RIGHT(s) - VIOGPU_SLOT_LEFT(s)) *
+                    (VIOGPU_SLOT_BOTTOM(s) - VIOGPU_SLOT_TOP(s));
+            if (iBest == VIOGPU_SHARED_SLOTS || waste < lBestWaste) {
+                iBest = i;
+                lBestWaste = waste;
+            }
+        }
+
+        if (iBest == VIOGPU_SHARED_SLOTS ||
+            (lBestWaste > SHARED_MERGE_SLACK && iEmpty != VIOGPU_SHARED_SLOTS)) {
+            if (iEmpty == VIOGPU_SHARED_SLOTS) {
+                return FALSE;   /* nothing armed */
+            }
+            iBest = iEmpty;
+            ullNew = VIOGPU_SLOT_ARMED |
+                     VIOGPU_SLOT_PACK(prect->Left, prect->Top, prect->Right, prect->Bottom);
+        } else {
+            ULONGLONG s = (ULONGLONG)allSlots[iBest];
+
+            ullNew = VIOGPU_SLOT_ARMED |
+                     VIOGPU_SLOT_PACK(min(prect->Left, VIOGPU_SLOT_LEFT(s)),
+                                      min(prect->Top, VIOGPU_SLOT_TOP(s)),
+                                      max(prect->Right, VIOGPU_SLOT_RIGHT(s)),
+                                      max(prect->Bottom, VIOGPU_SLOT_BOTTOM(s)));
+        }
+
+        if (_InterlockedCompareExchange64(&pShared->Slot[iBest], (LONGLONG)ullNew, allSlots[iBest]) ==
+            allSlots[iBest]) {
+            pShared->Requests++;    /* only this side writes it */
+            return TRUE;
+        }
+        /* The miniport collected or disarmed meanwhile: look again. */
+    }
+    return FALSE;
 }
 
 /* Send the accumulated rectangle to the miniport. */
@@ -60,6 +158,9 @@ vFlush(
         vOverlayComposite(ppdev, &ppdev->rclDirty);
     }
 
+    if (bFlushShared(ppdev, &rect)) {
+        return;
+    }
     ulStatus = EngDeviceIoControl(ppdev->hDriver, IOCTL_VIOGPU_FLUSH, &rect, sizeof(rect),
                                   NULL, 0, &cjReturned);
     if (ulStatus != 0) {

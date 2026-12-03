@@ -822,6 +822,9 @@ static const LATENCY g_latency[] = {
 /* TRUE when the driver offers this driver's flush-control escape. */
 static BOOL g_flushControl;
 
+/* The shared flush slots setting to send with the hold-off: VIOGPU_HOLDOFF_KEEP leaves it. */
+static ULONG g_shared = VIOGPU_HOLDOFF_KEEP;
+
 /* Read the flush counters, setting the hold-off and its burst cap unless they are KEEP. */
 static BOOL
 FlushControl(
@@ -839,6 +842,7 @@ FlushControl(
     control.HoldOffMs = holdOffMs;
     control.Note = 0;
     control.BurstMaxMs = burstMaxMs;
+    control.Shared = g_shared;
     return ExtEscape(b->dc, VIOGPU_ESCAPE_FLUSH_CONTROL, sizeof(control), (LPCSTR)&control,
                      sizeof(*stats), (LPSTR)stats) > 0;
 }
@@ -918,9 +922,10 @@ RunLatency(
         SerialMark('E', id, n, (DWORD)((t1.QuadPart - t0.QuadPart) * 1000000 / frequency.QuadPart));
     }
     if (counted && FlushControl(b, VIOGPU_HOLDOFF_KEEP, VIOGPU_HOLDOFF_KEEP, &after)) {
-        Report("FLUSH id=%d trial=%s trials=%lu requests=%lu submits=%lu rects=%lu timer=%lu\n",
+        Report("FLUSH id=%d trial=%s trials=%lu requests=%lu submits=%lu rects=%lu timer=%lu shared=%lu\n",
                id, l->name, trials, after.Requests - before.Requests, after.Submits - before.Submits,
-               after.Rects - before.Rects, after.TimerFires - before.TimerFires);
+               after.Rects - before.Rects, after.TimerFires - before.TimerFires,
+               after.SharedRequests - before.SharedRequests);
     }
     if (l->cleanup != NULL) {
         l->cleanup(b);
@@ -1076,6 +1081,7 @@ main(
     DWORD trials = 40;
     ULONG holdOff = VIOGPU_HOLDOFF_KEEP;
     ULONG burstMax = VIOGPU_HOLDOFF_KEEP;
+    ULONG shared = VIOGPU_HOLDOFF_KEEP;
     VIOGPU_FLUSH_STATS original;
     BOOL restoreHoldOff = FALSE;
 
@@ -1100,6 +1106,9 @@ main(
         if (argc > argument + 2) {
             burstMax = MsArgument(argv[argument + 2]);
         }
+        if (argc > argument + 3) {
+            shared = MsArgument(argv[argument + 3]);
+        }
     } else {
         if (argc > argument) {
             seconds = (DWORD)atoi(argv[argument]);
@@ -1110,7 +1119,7 @@ main(
     }
     if (seconds == 0 || passes <= 0 || trials == 0) {
         printf("usage: gfxbench [width height] [seconds] [passes]\n"
-               "       gfxbench latency [width height] [trials] [hold-off ms|-] [burst cap ms|-]\n");
+               "       gfxbench latency [width height] [trials] [hold-off ms|-] [burst cap ms|-] [shared 0|1|-]\n");
         return 2;
     }
 
@@ -1166,10 +1175,12 @@ main(
         if (FlushControl(b, VIOGPU_HOLDOFF_KEEP, VIOGPU_HOLDOFF_KEEP, &original)) {
             VIOGPU_FLUSH_STATS now;
 
-            restoreHoldOff = holdOff != VIOGPU_HOLDOFF_KEEP || burstMax != VIOGPU_HOLDOFF_KEEP;
+            restoreHoldOff = holdOff != VIOGPU_HOLDOFF_KEEP || burstMax != VIOGPU_HOLDOFF_KEEP ||
+                             shared != VIOGPU_HOLDOFF_KEEP;
+            g_shared = shared;
             FlushControl(b, holdOff, burstMax, &now);
-            Report("FLUSH holdoff=%lu burst=%lu was=%lu/%lu\n", now.HoldOffMs, now.BurstMaxMs,
-                   original.HoldOffMs, original.BurstMaxMs);
+            Report("FLUSH holdoff=%lu burst=%lu shared=%lu was=%lu/%lu/%lu\n", now.HoldOffMs,
+                   now.BurstMaxMs, now.Shared, original.HoldOffMs, original.BurstMaxMs, original.Shared);
         } else if (holdOff != VIOGPU_HOLDOFF_KEEP) {
             Report("FLUSH unavailable: hold-off %lu not set\n", holdOff);
         }
@@ -1183,6 +1194,7 @@ main(
         }
         timeEndPeriod(1);
         if (restoreHoldOff) {
+            g_shared = original.Shared;
             FlushControl(b, original.HoldOffMs, original.BurstMaxMs, &original);
         }
         Report("DONE\n");

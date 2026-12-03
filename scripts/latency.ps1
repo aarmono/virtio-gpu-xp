@@ -21,7 +21,8 @@
     section 8); a cap at or below the hold-off keeps it fixed. Leave one out
     to keep the driver's own value. QXL and std VGA ignore both and run once.
     For this driver the summary also gives the batches and rectangles sent to
-    the host per trial.
+    the host per trial. -Shared 0,1 does the same for the shared flush slots
+    (off: every flush is an IOCTL).
 
     Trials (gfxbench.c, "gfxbench latency"), each from a quiet screen:
         key       one character drawn
@@ -40,6 +41,7 @@ param(
     [int]$Trials = 40,
     [ValidateRange(0, 100)][int[]]$HoldOff,
     [ValidateRange(0, 100)][int[]]$BurstMax,
+    [ValidateRange(0, 1)][int[]]$Shared,
     [string]$Disk,
     [int]$BootSeconds = 75,
     [string]$OutDir
@@ -61,7 +63,7 @@ function Get-Percentile([double[]]$values, [double]$p) {
 
 function Read-Latency([string]$path) {
     $starts = @{}; $guest = @{}; $seen = @{}; $names = @{}; $driver = ''; $note = ''
-    $flush = @{}; $holdOffMs = $null; $burstMaxMs = $null
+    $flush = @{}; $holdOffMs = $null; $burstMaxMs = $null; $sharedOn = $null
     foreach ($line in Get-Content $path) {
         if ($line.StartsWith('#')) { if ($line -match 'captures') { $note = $line.TrimStart('# ') }; continue }
         $parts = $line.Split(',', 3)
@@ -76,9 +78,10 @@ function Read-Latency([string]$path) {
             elseif ($text -match '^E (\d+) (\d+) (\d+)') { $guest["$($Matches[1])/$($Matches[2])"] = [double]$Matches[3] / 1000 }
             elseif ($text -match '^BEGIN id=(\d+) trial=(\S+)') { $names[[int]$Matches[1]] = $Matches[2] }
             elseif ($text -match '^DRIVER (.*)$') { $driver = $Matches[1] }
-            elseif ($text -match '^FLUSH holdoff=(\d+)(?: burst=(\d+))?') {
+            elseif ($text -match '^FLUSH holdoff=(\d+)(?: burst=(\d+))?(?: shared=(\d+))?') {
                 $holdOffMs = [int]$Matches[1]
                 if ($Matches[2]) { $burstMaxMs = [int]$Matches[2] }
+                if ($Matches[3]) { $sharedOn = [int]$Matches[3] }
             }
             elseif ($text -match '^FLUSH id=(\d+) .*trials=(\d+) requests=(\d+) submits=(\d+) rects=(\d+)') {
                 $n = [double]$Matches[2]
@@ -106,6 +109,7 @@ function Read-Latency([string]$path) {
             Capture = $note
             HoldOffMs = $holdOffMs
             BurstMaxMs = $burstMaxMs
+            SharedOn = $sharedOn
             RequestsPerTrial = if ($flush.ContainsKey($id)) { $flush[$id].Requests } else { $null }
             SubmitsPerTrial = if ($flush.ContainsKey($id)) { $flush[$id].Submits } else { $null }
             RectsPerTrial = if ($flush.ContainsKey($id)) { $flush[$id].Rects } else { $null }
@@ -115,23 +119,25 @@ function Read-Latency([string]$path) {
 
 $results = @()
 foreach ($device in $Vga) {
-    # Only this driver has a hold-off. Each setting is (hold-off, burst cap);
-    # $null leaves a value at the driver's own.
+    # Only this driver has these settings. Each is (hold-off, burst cap,
+    # shared slots); $null leaves a value at the driver's own.
     $settings = New-Object System.Collections.ArrayList
-    $holdOffs = @($null); $caps = @($null)
+    $holdOffs = @($null); $caps = @($null); $shares = @($null)
     if ($device -eq 'virtio') {
         if ($HoldOff.Count -gt 0) { $holdOffs = $HoldOff }
         if ($BurstMax.Count -gt 0) { $caps = $BurstMax }
+        if ($Shared.Count -gt 0) { $shares = $Shared }
     }
-    foreach ($h in $holdOffs) { foreach ($m in $caps) { [void]$settings.Add(@($h, $m)) } }
+    foreach ($h in $holdOffs) { foreach ($m in $caps) { foreach ($s in $shares) { [void]$settings.Add(@($h, $m, $s)) } } }
     foreach ($display in $Ui) {
         foreach ($setting in $settings) {
-            $h = $setting[0]; $m = $setting[1]
+            $h = $setting[0]; $m = $setting[1]; $s = $setting[2]
             $suffix = ''; $label = ''; $arguments = ''
             if ($null -ne $h) { $suffix += "-h$h"; $label += ", hold-off $h ms" }
             if ($null -ne $m) { $suffix += "-b$m"; $label += ", burst cap $m ms" }
-            if ($null -ne $h -or $null -ne $m) {
-                $arguments = " $(if ($null -ne $h) { $h } else { '-' }) $(if ($null -ne $m) { $m } else { '-' })"
+            if ($null -ne $s) { $suffix += "-s$s"; $label += ", shared slots $(if ($s) { 'on' } else { 'off' })" }
+            if ($null -ne $h -or $null -ne $m -or $null -ne $s) {
+                $arguments = ' ' + ((@($h, $m, $s) | ForEach-Object { if ($null -ne $_) { "$_" } else { '-' } }) -join ' ')
             }
             $csv = Join-Path $OutDir "$device-$display$suffix.csv"
             Write-Host "== $device on $display$label"
@@ -177,13 +183,13 @@ $md = @("# Display latency in a local QEMU window, $(Get-Date -Format 'yyyy-MM-d
         '|---|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|')
 foreach ($r in $results) {
     $anim = $r.Trial -eq 'anim'
-    $md += "| $($r.Vga) | $($r.Ui) | $(if ($null -ne $r.HoldOffMs) { "$($r.HoldOffMs)$(if ($null -ne $r.BurstMaxMs) { " / $($r.BurstMaxMs)" })" }) | $($r.Trial) | $($r.Shown)/$($r.Count) | $(& $fmt $r.LatMedian) | $(& $fmt $r.LatP90) | $(& $fmt $r.LatMax) | $(& $fmt $r.GuestMedian) | " +
+    $md += "| $($r.Vga) | $($r.Ui) | $(if ($null -ne $r.HoldOffMs) { "$($r.HoldOffMs)$(if ($null -ne $r.BurstMaxMs) { " / $($r.BurstMaxMs)" })$(if ($null -ne $r.SharedOn) { ", shared $(if ($r.SharedOn) { 'on' } else { 'off' })" })" }) | $($r.Trial) | $($r.Shown)/$($r.Count) | $(& $fmt $r.LatMedian) | $(& $fmt $r.LatP90) | $(& $fmt $r.LatMax) | $(& $fmt $r.GuestMedian) | " +
            "$(if ($null -ne $r.SubmitsPerTrial) { & $fmt $r.SubmitsPerTrial }) | $(if ($null -ne $r.RectsPerTrial) { & $fmt $r.RectsPerTrial }) | " +
            "$(if ($anim) { & $fmt $r.ShownFps } else { '' }) | $(if ($anim) { "$(& $fmt $r.GapP90) / $(& $fmt $r.GapMax)" } else { '' }) |"
 }
 $md += ''
-$md += ($results | Select-Object Vga, Ui, HoldOffMs, BurstMaxMs, Driver, Capture -Unique | ForEach-Object {
-    "- $($_.Vga)/$($_.Ui)$(if ($null -ne $_.HoldOffMs) { ", hold-off $($_.HoldOffMs) ms" })$(if ($null -ne $_.BurstMaxMs) { ", burst cap $($_.BurstMaxMs) ms" }): driver ``$($_.Driver)``; $($_.Capture)" })
+$md += ($results | Select-Object Vga, Ui, HoldOffMs, BurstMaxMs, SharedOn, Driver, Capture -Unique | ForEach-Object {
+    "- $($_.Vga)/$($_.Ui)$(if ($null -ne $_.HoldOffMs) { ", hold-off $($_.HoldOffMs) ms" })$(if ($null -ne $_.BurstMaxMs) { ", burst cap $($_.BurstMaxMs) ms" })$(if ($null -ne $_.SharedOn) { ", shared slots $(if ($_.SharedOn) { 'on' } else { 'off' })" }): driver ``$($_.Driver)``; $($_.Capture)" })
 $md | Set-Content (Join-Path $OutDir 'summary.md') -Encoding utf8
 $md | Write-Host
 Write-Host "`nResults in $OutDir"

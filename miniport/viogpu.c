@@ -155,7 +155,10 @@ C_ASSERT(VIOGPU_RESP_OFFSET + VIOGPU_RESP_BYTES <= VIOGPU_PAGE_SIZE);
 #define VIOGPU_CURSOR_XFER_RESP 320
 #define VIOGPU_CURSOR_ENTRY     384     /* the cursor resource's backing entry */
 #define VIOGPU_CURSOR_CMD       448     /* cursor queue: UPDATE_CURSOR / MOVE_CURSOR */
-C_ASSERT(VIOGPU_FLUSH_OFFSET + VIOGPU_CURSOR_CMD + sizeof(VIRTIO_GPU_UPDATE_CURSOR) <= VIOGPU_PAGE_SIZE);
+#define VIOGPU_SHARED_OFFSET    512     /* VIOGPU_FLUSH_SHARED; never given to the device */
+C_ASSERT(VIOGPU_CURSOR_CMD + sizeof(VIRTIO_GPU_UPDATE_CURSOR) <= VIOGPU_SHARED_OFFSET);
+C_ASSERT(VIOGPU_SHARED_OFFSET % 8 == 0);
+C_ASSERT(VIOGPU_FLUSH_OFFSET + VIOGPU_SHARED_OFFSET + sizeof(VIOGPU_FLUSH_SHARED) <= VIOGPU_PAGE_SIZE);
 C_ASSERT(VIOGPU_RESP_OFFSET + VIOGPU_RESP_BYTES <= VIOGPU_FLUSH_OFFSET);
 
 /*
@@ -257,6 +260,9 @@ typedef struct _VIOGPU_DEVICE_EXTENSION {
     ULONG BurstMaxMs;           /* the longest window during a burst */
     ULONG HoldOffNowMs;         /* the window last set */
     BOOLEAN BurstContinues;     /* the last window ended with requests waiting */
+    VIOGPU_FLUSH_SHARED *Shared;    /* slots the display driver fills while we are busy */
+    BOOLEAN SharedEnabled;      /* arm the slots when a batch goes out */
+    BOOLEAN SharedArmed;        /* the slots are armed: a completion or the timer will collect them */
     ULONG FlushRequests;
     ULONG FlushSubmits;
     ULONG FlushRects;
@@ -378,6 +384,8 @@ CommonWrite64(
 
 /* ---- Transport ---------------------------------------------------------- */
 
+static VOID ViogpuDropShared(PVIOGPU_DEVICE_EXTENSION Ext);
+
 /*
  * Put the device back in its reset state. On virtio-vga this hands the
  * display back to the VGA side. Callable at any IRQL, including bugcheck.
@@ -400,6 +408,7 @@ ViogpuResetDevice(
     Ext->FlushInFlight = 0;
     Ext->NumPending = 0;
     Ext->SourceOffset = 0;
+    ViogpuDropShared(Ext);
 
     /* The host forgets the cursor; CursorShapeValid lets mode set replay it. */
     Ext->CursorResourceCreated = FALSE;
@@ -550,6 +559,123 @@ Fail:
     return FALSE;
 }
 
+/* ---- Shared flush slots (DESIGN.md section 8) ---------------------------- */
+
+static VOID ViogpuAddPending(PVIOGPU_DEVICE_EXTENSION Ext, const VIOGPU_RECT *Rect);
+
+/* Swap a slot's value for Value and return the old one, atomically. */
+static LONGLONG
+ViogpuSlotExchange(
+    volatile LONGLONG *Slot,
+    LONGLONG Value
+    )
+{
+    LONGLONG old = *Slot;   /* a torn read only costs another round */
+
+    for (;;) {
+        LONGLONG seen = _InterlockedCompareExchange64(Slot, Value, old);
+
+        if (seen == old) {
+            return old;
+        }
+        old = seen;
+    }
+}
+
+/* A batch has gone out: let the display driver leave rectangles in the slots. Lock held. */
+static VOID
+ViogpuArmShared(
+    PVIOGPU_DEVICE_EXTENSION Ext
+    )
+{
+    ULONG i;
+
+    if (Ext->Shared == NULL || !Ext->SharedEnabled || Ext->SharedArmed) {
+        return;
+    }
+    /* Slots that are not armed are 0 and the display driver leaves them alone. */
+    for (i = 0; i < VIOGPU_SHARED_SLOTS; i++) {
+        ViogpuSlotExchange(&Ext->Shared->Slot[i], (LONGLONG)VIOGPU_SLOT_ARMED);
+    }
+    Ext->SharedArmed = TRUE;
+}
+
+/* Move whatever the display driver left in the slots to the pending list; they stay armed. Lock held. */
+static VOID
+ViogpuCollectShared(
+    PVIOGPU_DEVICE_EXTENSION Ext
+    )
+{
+    ULONG i;
+
+    if (!Ext->SharedArmed) {
+        return;
+    }
+    for (i = 0; i < VIOGPU_SHARED_SLOTS; i++) {
+        ULONGLONG old = (ULONGLONG)ViogpuSlotExchange(&Ext->Shared->Slot[i],
+                                                      (LONGLONG)VIOGPU_SLOT_ARMED);
+        VIOGPU_RECT rect;
+
+        if ((old & VIOGPU_SLOT_RECT_MASK) == 0 || !Ext->ModeActive) {
+            continue;
+        }
+        rect.Left = VIOGPU_SLOT_LEFT(old);
+        rect.Top = VIOGPU_SLOT_TOP(old);
+        rect.Right = VIOGPU_SLOT_RIGHT(old);
+        rect.Bottom = VIOGPU_SLOT_BOTTOM(old);
+        if (rect.Right > (LONG)Ext->Modes[Ext->CurrentMode].Width) {
+            rect.Right = Ext->Modes[Ext->CurrentMode].Width;
+        }
+        if (rect.Bottom > (LONG)Ext->Modes[Ext->CurrentMode].Height) {
+            rect.Bottom = Ext->Modes[Ext->CurrentMode].Height;
+        }
+        if (rect.Left < rect.Right && rect.Top < rect.Bottom) {
+            ViogpuAddPending(Ext, &rect);
+        }
+    }
+}
+
+/*
+ * Idle with nothing pending: make the display driver call again. FALSE if a
+ * rectangle arrived meanwhile; the caller collects it and tries again. Lock held.
+ */
+static BOOLEAN
+ViogpuDisarmShared(
+    PVIOGPU_DEVICE_EXTENSION Ext
+    )
+{
+    ULONG i;
+
+    if (!Ext->SharedArmed) {
+        return TRUE;
+    }
+    for (i = 0; i < VIOGPU_SHARED_SLOTS; i++) {
+        if (_InterlockedCompareExchange64(&Ext->Shared->Slot[i], 0, (LONGLONG)VIOGPU_SLOT_ARMED) !=
+            (LONGLONG)VIOGPU_SLOT_ARMED) {
+            return FALSE;
+        }
+    }
+    Ext->SharedArmed = FALSE;
+    return TRUE;
+}
+
+/* Reset or mode set: forget the slots' rectangles along with the pending list. Lock held or no DPCs. */
+static VOID
+ViogpuDropShared(
+    PVIOGPU_DEVICE_EXTENSION Ext
+    )
+{
+    ULONG i;
+
+    if (Ext->Shared == NULL) {
+        return;
+    }
+    for (i = 0; i < VIOGPU_SHARED_SLOTS; i++) {
+        ViogpuSlotExchange(&Ext->Shared->Slot[i], 0);
+    }
+    Ext->SharedArmed = FALSE;
+}
+
 /* ---- Asynchronous flush ------------------------------------------------- */
 
 /*
@@ -668,14 +794,33 @@ ViogpuSubmitPendingFlush(
     Ext->BurstContinues = FALSE;
 }
 
-/* Send what is pending unless a batch is in flight or the hold-off is running. Lock held. */
+/*
+ * Send what is pending, the shared slots included, unless a batch is in
+ * flight or the hold-off is running. The slots stay armed while either is,
+ * since a completion or the timer will call here again; once neither is and
+ * nothing is left, they are disarmed. Lock held.
+ */
 static VOID
 ViogpuTrySubmitFlush(
     PVIOGPU_DEVICE_EXTENSION Ext
     )
 {
-    if (Ext->NumPending != 0 && Ext->FlushInFlight == 0 && !Ext->HoldOffActive) {
-        ViogpuSubmitPendingFlush(Ext);
+    for (;;) {
+        ViogpuCollectShared(Ext);
+        if (Ext->FlushInFlight != 0 || Ext->HoldOffActive) {
+            return;
+        }
+        if (Ext->NumPending != 0) {
+            ViogpuSubmitPendingFlush(Ext);
+            if (Ext->FlushInFlight != 0 || Ext->HoldOffActive) {
+                ViogpuArmShared(Ext);
+                return;
+            }
+            /* Nothing went out (no mode): nothing will come back to collect. */
+        }
+        if (ViogpuDisarmShared(Ext)) {
+            return;
+        }
     }
 }
 
@@ -698,6 +843,7 @@ ViogpuHoldOffDpc(
     ext->HoldOffActive = FALSE;
     ext->FlushTimerFires++;
     /* Drawing arrived during the window: the burst goes on (sent now or at completion). */
+    ViogpuCollectShared(ext);
     ext->BurstContinues = (BOOLEAN)(ext->NumPending != 0);
     ViogpuTrySubmitFlush(ext);
     VideoPortReleaseSpinLockFromDpcLevel(ext, ext->Lock);
@@ -1063,39 +1209,52 @@ ViogpuSetSource(
     return ok;
 }
 
-/* IOCTL_VIOGPU_FLUSH_CONTROL: report the counters; optionally set the hold-off and its burst cap. */
+/*
+ * IOCTL_VIOGPU_FLUSH_CONTROL: report the counters; optionally set the
+ * hold-off, its burst cap and whether the shared slots are used. Control is
+ * a copy: the buffered IOCTL's input and output share memory.
+ */
 static VOID
 ViogpuFlushControl(
     PVIOGPU_DEVICE_EXTENSION Ext,
-    ULONG HoldOffMs,
-    ULONG BurstMaxMs,
-    ULONG Note,
+    const VIOGPU_FLUSH_CONTROL *Control,
     VIOGPU_FLUSH_STATS *Stats
     )
 {
+    ULONG note = Control->Note;
+    ULONG sharedRequests;
     UCHAR irql;
 
-    UNREFERENCED_PARAMETER(Note);
+    UNREFERENCED_PARAMETER(note);
 
     VideoPortAcquireSpinLock(Ext, Ext->Lock, &irql);
-    if (HoldOffMs != VIOGPU_HOLDOFF_KEEP) {
-        Ext->HoldOffMs = HoldOffMs > VIOGPU_HOLDOFF_MAX_MS ? VIOGPU_HOLDOFF_MAX_MS : HoldOffMs;
+    if (Control->HoldOffMs != VIOGPU_HOLDOFF_KEEP) {
+        Ext->HoldOffMs = Control->HoldOffMs > VIOGPU_HOLDOFF_MAX_MS ? VIOGPU_HOLDOFF_MAX_MS
+                                                                    : Control->HoldOffMs;
     }
-    if (BurstMaxMs != VIOGPU_HOLDOFF_KEEP) {
-        Ext->BurstMaxMs = BurstMaxMs > VIOGPU_HOLDOFF_MAX_MS ? VIOGPU_HOLDOFF_MAX_MS : BurstMaxMs;
+    if (Control->BurstMaxMs != VIOGPU_HOLDOFF_KEEP) {
+        Ext->BurstMaxMs = Control->BurstMaxMs > VIOGPU_HOLDOFF_MAX_MS ? VIOGPU_HOLDOFF_MAX_MS
+                                                                      : Control->BurstMaxMs;
     }
+    if (Control->Shared != VIOGPU_HOLDOFF_KEEP) {
+        /* Turning them off takes effect when the slots are next disarmed. */
+        Ext->SharedEnabled = (BOOLEAN)(Control->Shared != 0 && Ext->Shared != NULL);
+    }
+    sharedRequests = Ext->Shared != NULL ? (ULONG)Ext->Shared->Requests : 0;
     Stats->HoldOffMs = Ext->HoldOffMs;
     Stats->BurstMaxMs = Ext->BurstMaxMs;
-    Stats->Requests = Ext->FlushRequests;
+    Stats->Shared = Ext->SharedEnabled;
+    Stats->SharedRequests = sharedRequests;
+    Stats->Requests = Ext->FlushRequests + sharedRequests;
     Stats->Submits = Ext->FlushSubmits;
     Stats->Rects = Ext->FlushRects;
     Stats->TimerFires = Ext->FlushTimerFires;
     Stats->SourceOffset = Ext->SourceOffset;
     VideoPortReleaseSpinLock(Ext, Ext->Lock, irql);
 
-    ViogpuLog(("flush control: note %u, hold-off %u ms (burst %u ms), %u requests, %u submits, %u rects, %u timer\n",
-               Note, Stats->HoldOffMs, Stats->BurstMaxMs, Stats->Requests, Stats->Submits, Stats->Rects,
-               Stats->TimerFires));
+    ViogpuLog(("flush control: note %u, hold-off %u ms (burst %u ms, shared %u), %u requests (%u shared), %u submits, %u rects, %u timer\n",
+               note, Stats->HoldOffMs, Stats->BurstMaxMs, Stats->Shared, Stats->Requests,
+               Stats->SharedRequests, Stats->Submits, Stats->Rects, Stats->TimerFires));
 }
 
 static VOID
@@ -1205,6 +1364,7 @@ ViogpuSubmitEx(
             Ext->ModeActive = FALSE;
             Ext->FlushInFlight = 0;
             Ext->NumPending = 0;
+            ViogpuDropShared(Ext);
             Ext->CursorTransferInFlight = FALSE;
             Ext->CursorQueueInFlight = FALSE;
             ViogpuLog(("command %04x timed out\n", cmd->Type));
@@ -1606,6 +1766,7 @@ ViogpuSetMode(
     Ext->ModeActive = FALSE;
     Ext->NumPending = 0;
     Ext->SourceOffset = 0;
+    ViogpuDropShared(Ext);
     VideoPortReleaseSpinLock(Ext, Ext->Lock, irql);
 
     /* A reset (text mode, power) leaves the device needing bring-up again. */
@@ -1920,6 +2081,9 @@ ViogpuFindAdapter(
     ext->SlotBufPa = ext->DmaPa + VIOGPU_SLOT_PAGE_OFFSET;
     ext->HoldOffMs = VIOGPU_FLUSH_HOLDOFF_MS;
     ext->BurstMaxMs = VIOGPU_FLUSH_BURST_MAX_MS;
+    ext->Shared = (VIOGPU_FLUSH_SHARED *)(ext->FlushBuf + VIOGPU_SHARED_OFFSET);
+    VideoPortZeroMemory(ext->Shared, sizeof(*ext->Shared));
+    ext->SharedEnabled = TRUE;
     KeInitializeTimer(ext->HoldOffTimer);
     KeInitializeDpc(ext->HoldOffDpc, ViogpuHoldOffDpc, ext);
     ext->TimerReady = TRUE;
@@ -2237,9 +2401,7 @@ ViogpuStartIO(
     case IOCTL_VIOGPU_FLUSH_CONTROL: {
         VIOGPU_FLUSH_CONTROL *in = RequestPacket->InputBuffer;
         VIOGPU_FLUSH_STATS *out = RequestPacket->OutputBuffer;
-        ULONG holdOffMs;
-        ULONG burstMaxMs;
-        ULONG note;
+        VIOGPU_FLUSH_CONTROL control;
 
         if (RequestPacket->InputBufferLength < sizeof(*in) ||
             RequestPacket->OutputBufferLength < sizeof(*out)) {
@@ -2247,10 +2409,8 @@ ViogpuStartIO(
             break;
         }
         /* The IOCTL is buffered: *in and *out are the same memory. */
-        holdOffMs = in->HoldOffMs;
-        burstMaxMs = in->BurstMaxMs;
-        note = in->Note;
-        ViogpuFlushControl(ext, holdOffMs, burstMaxMs, note, out);
+        control = *in;
+        ViogpuFlushControl(ext, &control, out);
         information = sizeof(*out);
         status = NO_ERROR;
         break;
@@ -2317,6 +2477,20 @@ ViogpuStartIO(
         }
         /* Nonpaged system memory, like the framebuffer. */
         *out = ext->CursorBuffer;
+        information = sizeof(*out);
+        status = NO_ERROR;
+        break;
+    }
+
+    case IOCTL_VIOGPU_GET_FLUSH_SHARED: {
+        PVOID *out = RequestPacket->OutputBuffer;
+
+        if (RequestPacket->OutputBufferLength < sizeof(*out)) {
+            status = ERROR_INSUFFICIENT_BUFFER;
+            break;
+        }
+        /* Nonpaged system memory in the DMA block; never given to the device. */
+        *out = (PVOID)ext->Shared;
         information = sizeof(*out);
         status = NO_ERROR;
         break;

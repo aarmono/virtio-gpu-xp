@@ -20,6 +20,11 @@
  * blitted from memory, full-screen locks) with the miniport's flush hold-off
  * off and at ms (default 1), and reports how many flushes each one sent.
  *
+ * "ddtest calls [count]" times small calls to see where a GDI call's time
+ * goes: an escape the display driver answers, one that reaches the miniport,
+ * a 1x1 PatBlt into memory and one on the screen, at the default clock tick
+ * and at 1 ms.
+ *
  * "ddtest frames" measures DirectDraw frame rates (DESIGN.md 12.9 step 1):
  * blits to the primary (copy, stretch, source colour key, colour fill) and
  * video playback from YUY2 frames. It reports where DirectDraw put each
@@ -53,6 +58,7 @@
 
 #define INITGUID
 #include <windows.h>
+#include <mmsystem.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -175,6 +181,7 @@ FlushControl(
     control.HoldOffMs = holdOffMs;
     control.Note = note;
     control.BurstMaxMs = VIOGPU_HOLDOFF_KEEP;
+    control.Shared = VIOGPU_HOLDOFF_KEEP;
     result = ExtEscape(dc, VIOGPU_ESCAPE_FLUSH_CONTROL, sizeof(control), (LPCSTR)&control,
                        sizeof(*stats), (LPSTR)stats);
     ReleaseDC(NULL, dc);
@@ -306,6 +313,150 @@ Bench(
 
     FlushControl(original.HoldOffMs, 0, &after);
     Report("bench: done, hold-off back to %lu ms\n", after.HoldOffMs);
+    return 0;
+}
+
+/* ---- "ddtest calls": where a small GDI call's time goes ------------------ */
+
+/* As FlushControl, also setting the burst cap and the shared slots unless they are KEEP. */
+static BOOL
+FlushControlBurst(
+    ULONG holdOffMs,
+    ULONG burstMaxMs,
+    ULONG shared,
+    VIOGPU_FLUSH_STATS *stats
+    )
+{
+    VIOGPU_FLUSH_CONTROL control;
+    HDC dc = GetDC(NULL);
+    int result;
+
+    control.HoldOffMs = holdOffMs;
+    control.Note = 0;
+    control.BurstMaxMs = burstMaxMs;
+    control.Shared = shared;
+    result = ExtEscape(dc, VIOGPU_ESCAPE_FLUSH_CONTROL, sizeof(control), (LPCSTR)&control,
+                       sizeof(*stats), (LPSTR)stats);
+    ReleaseDC(NULL, dc);
+    return result > 0;
+}
+
+enum { CALLS_QUERY, CALLS_IOCTL, CALLS_MEM, CALLS_SCREEN, CALLS_KINDS };
+
+/* Make count calls of one kind and return the microseconds per call. */
+static double
+TimeCalls(
+    int kind,
+    HDC screen,
+    HDC mem,
+    DWORD count
+    )
+{
+    LARGE_INTEGER frequency;
+    LARGE_INTEGER t0;
+    LARGE_INTEGER t1;
+    ULONG escape = VIOGPU_ESCAPE_FLUSH_CONTROL;
+    VIOGPU_FLUSH_CONTROL control;
+    VIOGPU_FLUSH_STATS stats;
+    DWORD i;
+
+    control.HoldOffMs = VIOGPU_HOLDOFF_KEEP;
+    control.Note = 0;
+    control.BurstMaxMs = VIOGPU_HOLDOFF_KEEP;
+    control.Shared = VIOGPU_HOLDOFF_KEEP;
+
+    GdiFlush();
+    QueryPerformanceFrequency(&frequency);
+    QueryPerformanceCounter(&t0);
+    for (i = 0; i < count; i++) {
+        switch (kind) {
+        case CALLS_QUERY:
+            ExtEscape(screen, QUERYESCSUPPORT, sizeof(escape), (LPCSTR)&escape, 0, NULL);
+            break;
+        case CALLS_IOCTL:
+            ExtEscape(screen, VIOGPU_ESCAPE_FLUSH_CONTROL, sizeof(control), (LPCSTR)&control,
+                      sizeof(stats), (LPSTR)&stats);
+            break;
+        case CALLS_MEM:
+            PatBlt(mem, (int)(i % 64), 0, 1, 1, (i & 1) ? WHITENESS : BLACKNESS);
+            break;
+        default:
+            PatBlt(screen, 40 + (int)(i % 64), 60, 1, 1, (i & 1) ? WHITENESS : BLACKNESS);
+            break;
+        }
+    }
+    GdiFlush();
+    QueryPerformanceCounter(&t1);
+    return (double)(t1.QuadPart - t0.QuadPart) * 1e6 / (double)frequency.QuadPart / (double)count;
+}
+
+/*
+ * Time four kinds of call, each count times: an escape the display driver
+ * answers itself (QUERYESCSUPPORT), an escape that goes on to the miniport
+ * through EngDeviceIoControl (flush control, read only), a 1x1 PatBlt into a
+ * memory bitmap (GDI alone), and a 1x1 PatBlt on the screen (GDI, the hook
+ * and a flush, through a shared slot or an IOCTL). The screen PatBlt runs at
+ * the driver's settings, at a 100 ms hold-off, which leaves almost no
+ * batches (the difference is the round trips' share), and with the shared
+ * slots off, so that every flush is an IOCTL. All at the default clock tick
+ * and again at 1 ms.
+ */
+static int
+Calls(
+    DWORD count
+    )
+{
+    static const char *const names[CALLS_KINDS] = { "escape-query", "escape-ioctl", "patblt-mem", "patblt-screen" };
+    HDC screen = GetDC(NULL);
+    HDC mem = CreateCompatibleDC(screen);
+    HBITMAP bitmap = CreateCompatibleBitmap(screen, 64, 64);
+    HGDIOBJ old = SelectObject(mem, bitmap);
+    VIOGPU_FLUSH_STATS original;
+    VIOGPU_FLUSH_STATS before;
+    VIOGPU_FLUSH_STATS after;
+    int tick;
+    int kind;
+    int variant;
+
+    if (!FlushControlBurst(VIOGPU_HOLDOFF_KEEP, VIOGPU_HOLDOFF_KEEP, VIOGPU_HOLDOFF_KEEP, &original)) {
+        Report("calls: the driver does not support the flush control escape\n");
+        return 1;
+    }
+    Report("calls: %lu calls each, hold-off %lu ms, burst cap %lu ms, shared slots %s\n", count,
+           original.HoldOffMs, original.BurstMaxMs, original.Shared ? "on" : "off");
+    Report("tick kind           hold-off shared  us/call requests   shared  submits\n");
+
+    for (tick = 0; tick < 2; tick++) {
+        if (tick) {
+            timeBeginPeriod(1);
+        }
+        Sleep(500);
+        for (kind = 0; kind < CALLS_KINDS; kind++) {
+            for (variant = 0; variant < (kind == CALLS_SCREEN ? 3 : 1); variant++) {
+                ULONG holdOff = variant == 1 ? 100 : original.HoldOffMs;
+                ULONG burst = variant == 1 ? 100 : original.BurstMaxMs;
+                ULONG shared = variant == 2 ? 0 : original.Shared;
+                double us;
+
+                FlushControlBurst(holdOff, burst, shared, &before);
+                us = TimeCalls(kind, screen, mem, count);
+                FlushControlBurst(original.HoldOffMs, original.BurstMaxMs, original.Shared, &after);
+                Report("%-4s %-14s %8lu %6s %8.1f %8lu %8lu %8lu\n", tick ? "1ms" : "def", names[kind],
+                       holdOff, shared ? "on" : "off", us, after.Requests - before.Requests,
+                       after.SharedRequests - before.SharedRequests, after.Submits - before.Submits);
+                Sleep(300);
+            }
+        }
+        if (tick) {
+            timeEndPeriod(1);
+        }
+    }
+
+    SelectObject(mem, old);
+    DeleteObject(bitmap);
+    DeleteDC(mem);
+    ReleaseDC(NULL, screen);
+    Report("calls: done\n");
     return 0;
 }
 
@@ -2548,6 +2699,7 @@ main(
     BOOL flipMode = argc > 1 && lstrcmpiA(argv[1], "flip") == 0;
     BOOL burst = argc > 1 && lstrcmpiA(argv[1], "burst") == 0;
     BOOL paths = argc > 1 && lstrcmpiA(argv[1], "paths") == 0;
+    BOOL callsMode = argc > 1 && lstrcmpiA(argv[1], "calls") == 0;
     DWORD started;
     int cycle;
     LPDIRECTDRAW7 dd = NULL;
@@ -2559,6 +2711,16 @@ main(
     int y;
 
     g_log = fopen("C:\\ddtest.log", "w");
+
+    if (callsMode) {
+        int result = Calls(argc > 2 && atoi(argv[2]) > 0 ? (DWORD)atoi(argv[2]) : 20000);
+
+        Sleep(60000);
+        if (g_log != NULL) {
+            fclose(g_log);
+        }
+        return result;
+    }
 
     hr = DirectDrawCreateEx(NULL, (void **)&dd, &IID_IDirectDraw7, NULL);
     if (FAILED(hr)) {

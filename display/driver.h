@@ -112,6 +112,9 @@ typedef struct _PDEV {
     /* Bounds gathered within one drawing call; guarded by GDI's device lock. */
     BOOL bDirty;
     RECTL rclDirty;
+
+    /* The miniport's shared flush slots (DESIGN.md section 8), or NULL: then every flush is an IOCTL. */
+    VIOGPU_FLUSH_SHARED *pShared;
 } PDEV, *PPDEV;
 
 /* enable.c */
