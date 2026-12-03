@@ -1,0 +1,81 @@
+# Build the driver with WDK 7.1 and upload the install package: drvinst.exe
+# with viogpu.inf and the files it installs. Copy the package's files to a
+# disk or stick the guest can read and run drvinst.exe there (README.md,
+# "Install the driver").
+name: build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        config: [fre, chk]
+    steps:
+      - uses: actions/checkout@v4
+
+      # WDK 7.1 is not on the runner. The ISO is about 620 MB, so keep the
+      # unpacked parts between runs; the key changes when the install script
+      # (and so the list of parts) does.
+      - name: Cache WDK 7.1
+        uses: actions/cache@v4
+        with:
+          path: C:\WinDDK
+          key: wdk-7600.16385.1-${{ hashFiles('scripts/install-wdk.ps1') }}
+
+      - name: Install WDK 7.1
+        shell: pwsh
+        run: .\scripts\install-wdk.ps1 -Dest C:\WinDDK -Work "$env:RUNNER_TEMP\wdk"
+
+      - name: Build (${{ matrix.config }})
+        shell: cmd
+        run: call build.cmd ${{ matrix.config }}
+
+      - name: Collect the install package
+        shell: pwsh
+        run: |
+          $cfg = '${{ matrix.config }}'
+          $obj = "obj${cfg}_wxp_x86\i386"
+          $pkg = New-Item -ItemType Directory -Force package
+          $dbg = New-Item -ItemType Directory -Force package\debug
+          $files = @(
+            @('miniport\viogpu.inf',            $pkg),
+            @("tools\drvinst\$obj\drvinst.exe",  $pkg),
+            @("tools\viogpusvc\$obj\viogpusvc.exe", $pkg),
+            @("miniport\$obj\viogpu.sys",        $pkg),
+            @("display\$obj\viogpud.dll",        $pkg),
+            @("miniport\$obj\viogpu.pdb",        $dbg),
+            @("display\$obj\viogpud.pdb",        $dbg),
+            @("tools\ddtest\$obj\ddtest.exe",    $dbg)
+          )
+          # Check every output is there rather than rely only on build.exe's
+          # exit code.
+          foreach ($f in $files) {
+            if (-not (Test-Path $f[0])) { throw "Build output missing: $($f[0])" }
+            Copy-Item $f[0] $f[1]
+          }
+          Get-ChildItem -Recurse package | Format-Table FullName, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: viogpu-xp-${{ matrix.config }}
+          path: package\
+
+      - name: Upload build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs-${{ matrix.config }}
+          path: |
+            build${{ matrix.config }}_wxp_x86.log
+            build${{ matrix.config }}_wxp_x86.err
+            build${{ matrix.config }}_wxp_x86.wrn
+          if-no-files-found: ignore

@@ -44,6 +44,8 @@ build.cmd chk
 
 `chk` is the checked (debug) build and the default; `fre` is the free build. Output lands in `objchk_wxp_x86\i386\` or `objfre_wxp_x86\i386\` under each component.
 
+GitHub Actions builds both on every push ([.github/workflows/build.yml](.github/workflows/build.yml)) and keeps each install package (`drvinst.exe`, `viogpu.inf` and the files it installs) as a download on the run's page. The runner has no WDK, so [scripts/install-wdk.ps1](scripts/install-wdk.ps1) unpacks the needed parts from the WDK 7.1 ISO. It takes the ISO from Microsoft or, if that copy is gone, from one of two archived copies, and checks it against a pinned SHA-256 either way.
+
 ## Set up the guest
 
 ```powershell
