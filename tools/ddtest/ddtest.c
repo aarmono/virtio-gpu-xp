@@ -25,6 +25,10 @@
  * a 1x1 PatBlt into memory and one on the screen, at the default clock tick
  * and at 1 ms.
  *
+ * "ddtest stress [rounds]" tries to strand a rectangle in the shared flush
+ * slots: random drawing, slots toggled, mode sets and clock changes, each
+ * round ending in a grid that scripts\stress.ps1 checks in QEMU's screenshot.
+ *
  * "ddtest frames" measures DirectDraw frame rates (DESIGN.md 12.9 step 1):
  * blits to the primary (copy, stretch, source colour key, colour fill) and
  * video playback from YUY2 frames. It reports where DirectDraw put each
@@ -457,6 +461,331 @@ Calls(
     DeleteDC(mem);
     ReleaseDC(NULL, screen);
     Report("calls: done\n");
+    return 0;
+}
+
+/* ---- "ddtest stress": the shared flush slots ----------------------------- */
+
+#define STRESS_ROUNDS       24
+#define STRESS_CELL         16      /* grid cell, pixels */
+#define STRESS_CHAOS_MS     2000
+#define STRESS_HOLD_MS      6000    /* the host takes its screenshot meanwhile */
+#define STRESS_ORDER_STEP   7919    /* prime: cells are drawn in the order i * step mod count */
+
+static HANDLE g_serial = INVALID_HANDLE_VALUE;
+static ULONG g_stressRandom = 0x12345678;
+static LARGE_INTEGER g_stressFrequency;
+
+/* Report, and send the same line to COM1 for the host. */
+static void
+Announce(
+    const char *format,
+    ...
+    )
+{
+    char line[512];
+    va_list args;
+    DWORD written;
+
+    va_start(args, format);
+    _vsnprintf(line, sizeof(line) - 1, format, args);
+    va_end(args);
+    line[sizeof(line) - 1] = '\0';
+    Report("%s", line);
+    if (g_serial != INVALID_HANDLE_VALUE) {
+        WriteFile(g_serial, line, (DWORD)strlen(line), &written, NULL);
+    }
+}
+
+/* xorshift32, so that a run can be repeated. */
+static ULONG
+StressRandom(
+    void
+    )
+{
+    g_stressRandom ^= g_stressRandom << 13;
+    g_stressRandom ^= g_stressRandom >> 17;
+    g_stressRandom ^= g_stressRandom << 5;
+    return g_stressRandom;
+}
+
+/* A grid cell's colour; scripts\stress.ps1 computes the same. */
+static COLORREF
+StressCellColor(
+    int round,
+    int column,
+    int row
+    )
+{
+    ULONG h = (ULONG)(round + 1) * 0x9E3779B1UL ^ (ULONG)column * 0x85EBCA77UL ^ (ULONG)row * 0xC2B2AE3DUL;
+
+    h ^= h >> 15;
+    h *= 0x2C1B3C6DUL;
+    h ^= h >> 12;
+    return (COLORREF)(h & 0xFFFFFF);
+}
+
+/*
+ * Between calls, mostly nothing; sometimes a spin of up to 2 ms, about the
+ * time a batch is in flight or a hold-off runs, so that the next call lands
+ * on every side of the miniport arming and disarming the slots; now and then
+ * a sleep, which lets it go idle.
+ */
+static void
+StressPause(
+    void
+    )
+{
+    ULONG r = StressRandom() % 64;
+
+    if (r < 56) {
+        return;
+    }
+    if (r < 62) {
+        LARGE_INTEGER now;
+        LARGE_INTEGER end;
+
+        QueryPerformanceCounter(&end);
+        end.QuadPart += g_stressFrequency.QuadPart * (LONGLONG)(StressRandom() % 2000) / 1000000;
+        do {
+            QueryPerformanceCounter(&now);
+        } while (now.QuadPart < end.QuadPart);
+    } else {
+        Sleep(r == 62 ? 1 : StressRandom() % 20);
+    }
+}
+
+static void
+StressPump(
+    void
+    )
+{
+    MSG msg;
+
+    while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) {
+        TranslateMessage(&msg);
+        DispatchMessageA(&msg);
+    }
+}
+
+/* The window never paints itself, so nothing but this test draws in it. */
+static LRESULT CALLBACK
+StressWindowProc(
+    HWND window,
+    UINT message,
+    WPARAM wParam,
+    LPARAM lParam
+    )
+{
+    PAINTSTRUCT paint;
+
+    switch (message) {
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT:
+        BeginPaint(window, &paint);
+        EndPaint(window, &paint);
+        return 0;
+    }
+    return DefWindowProcA(window, message, wParam, lParam);
+}
+
+static void
+StressFill(
+    HDC dc,
+    int x,
+    int y,
+    int width,
+    int height,
+    COLORREF color
+    )
+{
+    HBRUSH brush = CreateSolidBrush(color);
+    HGDIOBJ old = SelectObject(dc, brush);
+
+    PatBlt(dc, x, y, width, height, PATCOPY);
+    SelectObject(dc, old);
+    DeleteObject(brush);
+}
+
+/*
+ * Try to strand a rectangle in the shared flush slots (DESIGN.md section 8).
+ * A topmost window covering the screen gets, each round: 2 s of random fills
+ * and screen-to-screen copies with random pauses; in some rounds the slots
+ * turned off and on again halfway, and in some a mode set straight after
+ * (1024x768 and 800x600 in turn), while batches are still pending; then a
+ * grid of 16x16 cells, each its own PatBlt with a colour that depends on the
+ * round, drawn in a scattered order with the same pauses. Odd rounds run with
+ * the clock at 1 ms. After the grid it writes "GRID round=..." to COM1 and
+ * waits 6 s; scripts\stress.ps1 takes QEMU's screenshot meanwhile and checks
+ * every cell. A cell that is wrong there was never sent to the host.
+ */
+static int
+Stress(
+    int rounds
+    )
+{
+    static const int widths[2] = { 1024, 800 };
+    static const int heights[2] = { 768, 600 };
+    VIOGPU_FLUSH_STATS original;
+    VIOGPU_FLUSH_STATS before;
+    VIOGPU_FLUSH_STATS after;
+    VIOGPU_FLUSH_STATS ignored;
+    WNDCLASSA windowClass;
+    HWND window;
+    int sizeIndex = 0;
+    int round;
+
+    if (!FlushControlBurst(VIOGPU_HOLDOFF_KEEP, VIOGPU_HOLDOFF_KEEP, VIOGPU_HOLDOFF_KEEP, &original)) {
+        Report("stress: the driver does not support the flush control escape\n");
+        return 1;
+    }
+    g_serial = CreateFileA("COM1", GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    QueryPerformanceFrequency(&g_stressFrequency);
+
+    ZeroMemory(&windowClass, sizeof(windowClass));
+    windowClass.lpfnWndProc = StressWindowProc;
+    windowClass.hInstance = GetModuleHandleA(NULL);
+    windowClass.lpszClassName = "ddtest-stress";
+    RegisterClassA(&windowClass);
+    window = CreateWindowExA(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, "ddtest-stress", "", WS_POPUP | WS_VISIBLE,
+                             0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN),
+                             NULL, NULL, windowClass.hInstance, NULL);
+    if (window == NULL) {
+        Report("stress: CreateWindowEx failed: %lu\n", GetLastError());
+        return 1;
+    }
+    SetForegroundWindow(window);
+    StressPump();
+
+    Announce("STRESS rounds=%d cell=%d step=%d hold-off=%lu burst=%lu shared=%lu\n", rounds, STRESS_CELL,
+             STRESS_ORDER_STEP, original.HoldOffMs, original.BurstMaxMs, original.Shared);
+
+    for (round = 0; round < rounds; round++) {
+        BOOL fastTick = (round & 1) != 0;
+        BOOL toggle = (round % 4) == 3;
+        BOOL modeSet = (round % 3) == 2;
+        BOOL slotsOff = FALSE;
+        int width = GetSystemMetrics(SM_CXSCREEN);
+        int height = GetSystemMetrics(SM_CYSCREEN);
+        int columns;
+        int rows;
+        int count;
+        int i;
+        ULONG operations = 0;
+        DWORD start;
+        HDC dc;
+
+        if (fastTick) {
+            timeBeginPeriod(1);
+        }
+        FlushControlBurst(VIOGPU_HOLDOFF_KEEP, VIOGPU_HOLDOFF_KEEP, VIOGPU_HOLDOFF_KEEP, &before);
+        dc = GetDC(window);
+
+        if (toggle) {
+            FlushControlBurst(VIOGPU_HOLDOFF_KEEP, VIOGPU_HOLDOFF_KEEP, 0, &ignored);
+            slotsOff = TRUE;
+        }
+        start = GetTickCount();
+        while (GetTickCount() - start < STRESS_CHAOS_MS) {
+            ULONG kind = StressRandom() % 32;
+            int x = (int)(StressRandom() % (ULONG)width);
+            int y = (int)(StressRandom() % (ULONG)height);
+            int w = 1 + (int)(StressRandom() % 300);
+            int h = 1 + (int)(StressRandom() % 300);
+
+            if (slotsOff && GetTickCount() - start >= STRESS_CHAOS_MS / 2) {
+                FlushControlBurst(VIOGPU_HOLDOFF_KEEP, VIOGPU_HOLDOFF_KEEP, original.Shared, &ignored);
+                slotsOff = FALSE;
+            }
+            if (kind < 3) {
+                BitBlt(dc, x, y, w, h, dc, (int)(StressRandom() % (ULONG)width),
+                       (int)(StressRandom() % (ULONG)height), SRCCOPY);
+            } else if (kind == 3) {
+                StressFill(dc, 0, 0, width, height, StressRandom() & 0xFFFFFF);
+            } else {
+                StressFill(dc, x, y, w, h, StressRandom() & 0xFFFFFF);
+            }
+            operations++;
+            StressPause();
+            if ((operations & 63) == 0) {
+                StressPump();
+            }
+        }
+        if (slotsOff) {
+            FlushControlBurst(VIOGPU_HOLDOFF_KEEP, VIOGPU_HOLDOFF_KEEP, original.Shared, &ignored);
+        }
+
+        /* A mode set straight after the drawing, with batches still pending. */
+        if (modeSet) {
+            DEVMODEA mode;
+            LONG result;
+
+            ReleaseDC(window, dc);
+            sizeIndex ^= 1;
+            ZeroMemory(&mode, sizeof(mode));
+            mode.dmSize = sizeof(mode);
+            mode.dmPelsWidth = (DWORD)widths[sizeIndex];
+            mode.dmPelsHeight = (DWORD)heights[sizeIndex];
+            mode.dmBitsPerPel = 32;
+            mode.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL;
+            result = ChangeDisplaySettingsA(&mode, 0);
+            if (result != DISP_CHANGE_SUCCESSFUL) {
+                Announce("ERROR mode %dx%d refused: %ld\n", widths[sizeIndex], heights[sizeIndex], result);
+                sizeIndex ^= 1;
+            }
+            width = GetSystemMetrics(SM_CXSCREEN);
+            height = GetSystemMetrics(SM_CYSCREEN);
+            SetWindowPos(window, HWND_TOPMOST, 0, 0, width, height, SWP_SHOWWINDOW);
+            for (i = 0; i < 20; i++) {
+                StressPump();
+                Sleep(50);
+            }
+            dc = GetDC(window);
+        }
+
+        /* The grid the host checks. */
+        columns = width / STRESS_CELL;
+        rows = height / STRESS_CELL;
+        count = columns * rows;
+        for (i = 0; i < count; i++) {
+            int cell = (int)(((ULONGLONG)i * STRESS_ORDER_STEP) % (ULONGLONG)count);
+            int column = cell % columns;
+            int row = cell / columns;
+
+            StressFill(dc, column * STRESS_CELL, row * STRESS_CELL, STRESS_CELL, STRESS_CELL,
+                       StressCellColor(round, column, row));
+            StressPause();
+            if ((i & 63) == 0) {
+                StressPump();
+            }
+        }
+        GdiFlush();
+        ReleaseDC(window, dc);
+        FlushControlBurst(VIOGPU_HOLDOFF_KEEP, VIOGPU_HOLDOFF_KEEP, VIOGPU_HOLDOFF_KEEP, &after);
+        Announce("GRID round=%d width=%d height=%d tick=%s toggle=%d modeset=%d chaos=%lu requests=%lu "
+                 "shared=%lu submits=%lu\n", round, width, height, fastTick ? "1ms" : "default", toggle,
+                 modeSet, operations, after.Requests - before.Requests,
+                 after.SharedRequests - before.SharedRequests, after.Submits - before.Submits);
+        if (fastTick) {
+            timeEndPeriod(1);
+        }
+
+        start = GetTickCount();
+        while (GetTickCount() - start < STRESS_HOLD_MS) {
+            StressPump();
+            Sleep(50);
+        }
+    }
+
+    if (sizeIndex != 0) {
+        ChangeDisplaySettingsA(NULL, 0);
+    }
+    DestroyWindow(window);
+    Announce("STRESS done\n");
+    if (g_serial != INVALID_HANDLE_VALUE) {
+        CloseHandle(g_serial);
+    }
     return 0;
 }
 
@@ -2700,6 +3029,7 @@ main(
     BOOL burst = argc > 1 && lstrcmpiA(argv[1], "burst") == 0;
     BOOL paths = argc > 1 && lstrcmpiA(argv[1], "paths") == 0;
     BOOL callsMode = argc > 1 && lstrcmpiA(argv[1], "calls") == 0;
+    BOOL stressMode = argc > 1 && lstrcmpiA(argv[1], "stress") == 0;
     DWORD started;
     int cycle;
     LPDIRECTDRAW7 dd = NULL;
@@ -2716,6 +3046,15 @@ main(
         int result = Calls(argc > 2 && atoi(argv[2]) > 0 ? (DWORD)atoi(argv[2]) : 20000);
 
         Sleep(60000);
+        if (g_log != NULL) {
+            fclose(g_log);
+        }
+        return result;
+    }
+
+    if (stressMode) {
+        int result = Stress(argc > 2 && atoi(argv[2]) > 0 ? atoi(argv[2]) : STRESS_ROUNDS);
+
         if (g_log != NULL) {
             fclose(g_log);
         }
