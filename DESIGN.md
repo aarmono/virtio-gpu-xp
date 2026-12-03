@@ -16,13 +16,13 @@ Wire-format numbers below are from memory of the virtio 1.2 spec (section 5.7) a
 
 ### 1.1 Implementation status
 
-Tested in an XP SP3 guest under QEMU 11.1 (TCG) and, for the measurements in sections 8, 12.11 and 12.12, the same guest under hardware virtualization (WHPX), driven headless by keystrokes and absolute mouse events, with QEMU's `virtio_gpu_update_cursor` trace and a port-0xE9 debug log as evidence.
+Tested in an XP SP3 guest under QEMU 11.1 (TCG) and, for the measurements in sections 5.5, 8, 12.11 and 12.12, the same guest under hardware virtualization (WHPX), driven headless by keystrokes and absolute mouse events, with QEMU's `virtio_gpu_update_cursor` trace and a port-0xE9 debug log as evidence.
 
 | Area | State |
 |---|---|
 | Transport, bring-up, mode list, mode set (sections 3, 5.1, 5.2) | Working |
 | Drawing hooks and flush (sections 5.3, 8, 9.3) | Working. Flushes are batched once per clock tick (section 8); measured under TCG and WHPX, and it gains more under WHPX. Each hooked GDI call is slow next to QXL and std VGA ([BENCHMARKS.md](BENCHMARKS.md)) |
-| Hardware cursor (sections 5.4, 5.5, 9.4) | Working as far as the host trace shows; on-screen appearance not checked |
+| Hardware cursor (sections 5.4, 5.5, 9.4) | Working as far as the host trace shows; on-screen appearance not checked. Plain moves skip the IOCTL (5.5): 21 µs a move under WHPX, from 557 µs |
 | Reset and power (section 5.7) | Full-screen text and back works, as do the reset at shutdown, hibernate and resume, and the bugcheck screen. **Standby (S3) is refused by the driver**, because waking from it ends in a bugcheck |
 | Mode change at run time | Not exercised |
 | Host resize, `DrvEscape`, `viogpusvc.exe` (section 5.6) | Working: the guest follows an SDL window through standard and arbitrary sizes |
@@ -170,6 +170,32 @@ The two queues are not ordered relative to each other, so step 3 must wait for s
 
 With `-device usb-tablet` the host pointer is absolute and the host draws the shape at its own position, so move latency is not guest-visible. Send the moves anyway for relative-mouse configurations.
 
+**No interrupts on `cursorq`.** The ring is created with `VRING_AVAIL_F_NO_INTERRUPT`. A command is known to be complete once the used index has passed it, which the next sender checks with a memory read. Only when a command has to wait behind one still in flight does the sender clear the flag, look again (the device may have finished before it saw the flag), and leave the command to the DPC that the interrupt brings. Each completion used to cost an interrupt, an ISR read that exits to QEMU, and a DPC.
+
+**Moves without the IOCTL.** A plain move does not go through the miniport. While the miniport keeps a gate open in the shared block (`VIOGPU_CURSOR_SHARED` in `inc/viogpu_ioctl.h`), `DrvMovePointer` puts the `MOVE_CURSOR` on `cursorq` itself and writes the notify register, whose system-space mapping the miniport publishes there. It uses descriptor 0 and the command buffer the miniport set up when it created the queue, and a command template with the current hot spot.
+
+- **The gate** is one 64-bit word, changed only by compare-exchange: OPEN, BUSY, WANT and PENDING bits, and the hot spot's latest position as two signed 16-bit halves.
+- **OPEN** is set by the miniport when it gives the queue back and a plain move is all that can happen next: the device running, a mode set, the pointer shown, its shape on the host, no transfer in flight and nothing of its own waiting. Shapes, show and hide still go through the IOCTLs, and the IOCTLs are the fallback whenever the gate is closed.
+- **BUSY** is the cursor queue's lock. The display driver takes it only while the gate is OPEN; the miniport takes it, under its spin lock, before it touches the queue. Whoever holds it writes the position.
+- **WANT**: the miniport's DPC can run while the display driver holds BUSY. It then sets WANT and leaves, rather than wait, and the display driver, seeing WANT when it gives the queue back, calls `IOCTL_VIOGPU_MOVE_CURSOR`, which lets the miniport do what it came for.
+- **PENDING**: if the last command is still in flight, the display driver asks for an interrupt and leaves the move. The DPC that follows sends the latest position. A later move that finds the queue free sends its own position and clears PENDING.
+
+Only `DrvMovePointer` sends this way, and GDI does not run it alongside the mode sets and resets that close the gate, so a reset never pulls the queue from under it. `IOCTL_VIOGPU_FLUSH_CONTROL` turns the path off and on for measurements.
+
+**Measured** with `ddtest pointer` (WHPX, free build, 3 December 2026), guest time per call:
+
+| Call | Before | No interrupts | And no IOCTL |
+|---|---|---|---|
+| `SetCursorPos` (`DrvMovePointer`) | 557 µs | 289 µs | 21 µs (12 µs at a 1 ms tick) |
+| `SetCursor` between two shapes (`DrvSetPointerShape`) | 864–916 µs | 651–736 µs | unchanged |
+| either, pointer hidden (GDI leaves the driver out) | under 1 µs | | |
+| an escape that reaches the miniport, for comparison | 208 µs | | |
+
+- **Before:** every call became its own cursor command in QEMU's trace, each costing the IOCTL, a notify, an interrupt and a DPC.
+- **Coalescing:** at 21 µs a move outruns the host, so most moves find the last one in flight and are left PENDING. In one run 4,000 moves became 545 commands, and the trace ended every burst at its last position.
+- **Checked:** in checked builds, with QEMU's main loop held up by PNG screendumps, every burst's last position also arrived. That covered moves left to the DPC (about 1,500 per run), full-screen fills between moves, and moves alternating with shape changes. The debug log showed no rejected command or timeout. One path never ran: a command of the miniport's own waiting behind a move of the display driver's, because a shape's transfer always took longer than the move ahead of it.
+- **Shape changes** still cost an IOCTL and the control-queue round trip for the 16 KB transfer.
+
 ### 5.6 Host resize
 
 1. Config interrupt (ISR bit 1). The interrupt handler only sets a flag; a device start sets it too, since the size may have changed while the device was down.
@@ -219,12 +245,12 @@ Defined with `CTL_CODE(FILE_DEVICE_VIDEO, 0x800 + n, METHOD_BUFFERED, FILE_ANY_A
 | 0 | `IOCTL_VIOGPU_FLUSH` | `RECTL` | Sequence 5.3, subject to the policy in section 8 |
 | 1 | `IOCTL_VIOGPU_GET_CURSOR_BUFFER` | none | Returns the kernel address of the 64×64 buffer |
 | 2 | `IOCTL_VIOGPU_SET_CURSOR` | position, visible flag, hot spot; pixels already in the shared cursor buffer | Sequence 5.4 |
-| 3 | `IOCTL_VIOGPU_MOVE_CURSOR` | position, visible flag | Sequence 5.5 |
+| 3 | `IOCTL_VIOGPU_MOVE_CURSOR` | position, visible flag | Sequence 5.5. Plain moves skip it while the shared gate is open |
 | 4 | `IOCTL_VIOGPU_GET_PREFERRED_MODE` | none | Sequence 5.6 step 3; returns the preferred size and a change counter |
-| 5 | `IOCTL_VIOGPU_FLUSH_CONTROL` | hold-off in ms (or keep), a note for the debug log, burst cap in ms (or keep), shared slots on or off (or keep) | Sets the flush hold-off, its burst cap and whether the shared slots are used, and returns the flush counters (section 8) and the transfer source (12.4). Also reachable from user mode as `VIOGPU_ESCAPE_FLUSH_CONTROL`, which `ddtest flip` uses to check where the host reads after each flip |
+| 5 | `IOCTL_VIOGPU_FLUSH_CONTROL` | hold-off in ms (or keep), a note for the debug log, burst cap in ms (or keep), shared slots on or off (or keep), moves without the IOCTL on or off (or keep) | Sets the flush hold-off, its burst cap, whether the shared slots are used and whether the display driver sends moves itself (5.5), and returns the flush counters (section 8), the cursor counters and the transfer source (12.4). Also reachable from user mode as `VIOGPU_ESCAPE_FLUSH_CONTROL`, which `ddtest flip` uses to check where the host reads after each flip |
 | 6 | `IOCTL_VIOGPU_SET_SOURCE` | byte offset into video memory | Sets the transfer source and queues a full-screen flush (12.4). Refused unless the offset is a multiple of 4 and a whole screen fits after it. Reachable from user mode as `VIOGPU_ESCAPE_SET_SOURCE` in checked builds of the display driver only, for `ddtest source` |
 | 7 | `IOCTL_VIOGPU_GET_VIDEO_MEMORY` | none | Returns the video-memory layout (12.3): total size, primary region, heap and composite offsets and sizes; heap and composite are 0 if only the primary region could be allocated. Reachable from user mode as `VIOGPU_ESCAPE_GET_VIDEO_MEMORY`, which `ddtest overlay` uses to find the composite region in its mapping |
-| 8 | `IOCTL_VIOGPU_GET_FLUSH_SHARED` | none | Returns the kernel address of the shared flush slots (section 8, step 7) |
+| 8 | `IOCTL_VIOGPU_GET_FLUSH_SHARED` | none | Returns the kernel address of the shared block: the flush slots (section 8, step 7) and the cursor gate (5.5) |
 
 ## 7. Framebuffer memory
 
@@ -361,7 +387,7 @@ Rules for bounds:
 
 Clear the unused part of the 64×64 buffer to transparent on every shape change.
 
-`GCAPS_ASYNCMOVE` lets GDI call `DrvMovePointer` without waiting for drawing to finish. It is worth enabling once the move path is known to touch only the cursor queue and its own lock. It is not enabled yet.
+`GCAPS_ASYNCMOVE` lets GDI call `DrvMovePointer` without waiting for drawing to finish. The move path now touches only the cursor queue and its gate (5.5), but the gate relies on GDI not running `DrvMovePointer` alongside mode sets and resets, which `GCAPS_ASYNCMOVE` would have to be checked against. It is not enabled yet.
 
 **Observed:** XP's default arrow arrives first as a monochrome shape and then as a 32bpp alpha shape with a drop shadow (hot spot 13,13); both are accepted. The I-beam uses inversion; it goes out as a black beam with a white outline (hot spot 11,11 after the one-pixel shift), and the host trace shows the update and the moves that follow. How it looks in a QEMU window has not been checked. Colour shapes are translated from 1, 4, 8, 16, 24 or 32 bpp.
 
@@ -412,6 +438,8 @@ The lock tracking is what makes this correct: an application writing through the
 One spin lock covers both virtqueues, the request buffers and the flush and cursor state; the cursor transfer on `controlq` drives `cursorq`, so separate locks would have to nest. `controlq` carries at most one flush batch (up to four pairs), one cursor transfer and one synchronous command at a time, each with its own fixed descriptors and buffers.
 
 The shared flush slots (section 8) are the one piece of flush state the display driver writes directly. It cannot take the spin lock, so every change to a slot on either side is a single 64-bit compare-exchange; the miniport still changes them only under its lock.
+
+`cursorq` is the exception to the single lock: the display driver sends plain moves on it (5.5). Its ring, command buffer and in-flight state belong to whoever holds the gate's BUSY bit. The miniport takes BUSY only while holding the spin lock and never waits for it: finding it taken, it marks the gate WANT and leaves the work to the IOCTL the display driver then sends. So the lock and BUSY never wait on each other.
 
 ## 11. Open questions
 

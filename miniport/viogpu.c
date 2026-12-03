@@ -12,7 +12,9 @@
  *
  * The hardware cursor (DESIGN.md 5.4, 5.5) is asynchronous too: a shape is
  * transferred on the control queue, and UPDATE_CURSOR / MOVE_CURSOR go out
- * one at a time on the cursor queue, keeping only the latest state.
+ * one at a time on the cursor queue, keeping only the latest state. Plain
+ * moves are sent by the display driver itself through a gate in the shared
+ * block (viogpu_ioctl.h), and the cursor queue runs without interrupts.
  *
  * Host resize (DESIGN.md 5.6): a config interrupt only sets a flag. The next
  * IOCTL_VIOGPU_GET_PREFERRED_MODE, polled by the resize helper through the
@@ -278,14 +280,15 @@ typedef struct _VIOGPU_DEVICE_EXTENSION {
     BOOLEAN CursorShapeDirty;   /* CursorBuffer is newer than the host's copy */
     BOOLEAN CursorShapeOnHost;  /* at least one transfer has completed */
     BOOLEAN CursorTransferInFlight;
-    BOOLEAN CursorQueueInFlight;
     BOOLEAN CursorUpdatePending;    /* shape or visibility changed */
     BOOLEAN CursorMovePending;
     BOOLEAN CursorVisible;
+    BOOLEAN SharedCursorEnabled;    /* let the display driver send moves (Shared->Cursor) */
     LONG CursorX;               /* hot spot position on screen */
     LONG CursorY;
     ULONG CursorHotX;
     ULONG CursorHotY;
+    ULONG CursorSends;          /* cursor commands the miniport sent */
 
     PUCHAR FrameBuffer;         /* video memory: the primary region first */
     PVOID FrameBufferMdl;       /* for user-mode mappings; NULL if it could not be built */
@@ -385,6 +388,7 @@ CommonWrite64(
 /* ---- Transport ---------------------------------------------------------- */
 
 static VOID ViogpuDropShared(PVIOGPU_DEVICE_EXTENSION Ext);
+static VOID ViogpuCursorClose(PVIOGPU_DEVICE_EXTENSION Ext);
 
 /*
  * Put the device back in its reset state. On virtio-vga this hands the
@@ -414,9 +418,9 @@ ViogpuResetDevice(
     Ext->CursorResourceCreated = FALSE;
     Ext->CursorShapeOnHost = FALSE;
     Ext->CursorTransferInFlight = FALSE;
-    Ext->CursorQueueInFlight = FALSE;
     Ext->CursorUpdatePending = FALSE;
     Ext->CursorMovePending = FALSE;
+    ViogpuCursorClose(Ext);
 
     if (Ext->CommonCfg == NULL) {
         return;
@@ -475,8 +479,35 @@ ViogpuSetupQueue(
     q->Avail = (volatile VRING_AVAIL *)(page + VIOGPU_AVAIL_OFFSET);
     q->Used = (volatile VRING_USED *)(page + VIOGPU_USED_OFFSET);
 
-    /* Both queues complete through the DPC, so leave interrupts enabled. */
-    q->Avail->Flags = 0;
+    /*
+     * The control queue completes through the DPC. The cursor queue is
+     * reclaimed by polling when the next command goes out, and asks for an
+     * interrupt only while a command waits behind one in flight.
+     */
+    q->Avail->Flags = Index == VIRTIO_GPU_QUEUE_CURSOR ? VRING_AVAIL_F_NO_INTERRUPT : 0;
+
+    if (Index == VIRTIO_GPU_QUEUE_CURSOR) {
+        /*
+         * Every cursor command, the miniport's or the display driver's, is
+         * one device-readable descriptor (the device writes no response
+         * here): descriptor 0, always pointing at the same buffer.
+         */
+        VIOGPU_CURSOR_SHARED *c = &Ext->Shared->Cursor;
+
+        q->Desc[0].Addr = Ext->FlushBufPa + VIOGPU_CURSOR_CMD;
+        q->Desc[0].Len = sizeof(VIRTIO_GPU_UPDATE_CURSOR);
+        q->Desc[0].Flags = 0;
+        q->Desc[0].Next = 0;
+        c->Command = (volatile ULONG *)(Ext->FlushBuf + VIOGPU_CURSOR_CMD);
+        c->AvailFlags = &q->Avail->Flags;
+        c->AvailIdx = &q->Avail->Idx;
+        c->AvailRing = &q->Avail->Ring[0];
+        c->UsedIdx = &q->Used->Idx;
+        c->QueueSize = (USHORT)size;
+        c->QueueIndex = (USHORT)Index;
+        c->LastUsed = 0;
+        c->InFlight = 0;
+    }
 
     notifyOffset = (ULONG)CommonRead16(Ext, VIRTIO_COMMON_Q_NOFF) * Ext->NotifyOffMultiplier;
     if (notifyOffset + sizeof(USHORT) > Ext->NotifyCfgLength) {
@@ -484,6 +515,10 @@ ViogpuSetupQueue(
         return FALSE;
     }
     q->Notify = (PUSHORT)(Ext->NotifyCfg + notifyOffset);
+    if (Index == VIRTIO_GPU_QUEUE_CURSOR) {
+        /* A system-space mapping, so the display driver can write it too. */
+        Ext->Shared->Cursor.Notify = q->Notify;
+    }
 
     CommonWrite64(Ext, VIRTIO_COMMON_Q_DESC, q->PagePa);
     CommonWrite64(Ext, VIRTIO_COMMON_Q_AVAIL, q->PagePa + VIOGPU_AVAIL_OFFSET);
@@ -867,10 +902,154 @@ ViogpuCheckResponse(
 /* ---- Hardware cursor ---------------------------------------------------- */
 
 /*
+ * The cursor queue is shared with the display driver, which sends plain
+ * moves itself while the gate is open (viogpu_ioctl.h, DESIGN.md 5.5). The
+ * miniport touches the queue only between ViogpuCursorTake and
+ * ViogpuCursorRelease, with the lock held, so the lock and the gate's BUSY
+ * bit never wait on each other.
+ */
+
+/* The gate, read in one piece. */
+static LONGLONG
+ViogpuGateRead(
+    VIOGPU_CURSOR_SHARED *Cursor
+    )
+{
+    return _InterlockedCompareExchange64(&Cursor->Gate, 0, 0);
+}
+
+/* Free the cursor queue if the device has finished its command. Gate BUSY. */
+static VOID
+ViogpuReclaimCursor(
+    VIOGPU_CURSOR_SHARED *Cursor
+    )
+{
+    if (Cursor->InFlight && *Cursor->UsedIdx != Cursor->LastUsed) {
+        Cursor->LastUsed = *Cursor->UsedIdx;
+        Cursor->InFlight = 0;
+    }
+}
+
+/*
+ * Take the cursor queue. If the display driver has it, mark the gate WANT
+ * and return FALSE: it calls IOCTL_VIOGPU_MOVE_CURSOR when it is done, and
+ * that brings the miniport back. Picks up the position the display driver
+ * last sent and any move it left behind. Lock held.
+ */
+static BOOLEAN
+ViogpuCursorTake(
+    PVIOGPU_DEVICE_EXTENSION Ext
+    )
+{
+    VIOGPU_CURSOR_SHARED *c = &Ext->Shared->Cursor;
+    LONGLONG s = ViogpuGateRead(c);
+    LONGLONG n;
+    LONGLONG seen;
+
+    for (;;) {
+        if (s & VIOGPU_GATE_BUSY) {
+            n = s | VIOGPU_GATE_WANT;
+        } else {
+            n = (s | VIOGPU_GATE_BUSY) & ~(LONGLONG)(VIOGPU_GATE_OPEN | VIOGPU_GATE_PENDING);
+        }
+        seen = _InterlockedCompareExchange64(&c->Gate, n, s);
+        if (seen == s) {
+            break;
+        }
+        s = seen;
+    }
+    if (s & VIOGPU_GATE_BUSY) {
+        return FALSE;
+    }
+
+    /* Only the holder writes the position, so it is the latest either side sent. */
+    Ext->CursorX = VIOGPU_GATE_X(s);
+    Ext->CursorY = VIOGPU_GATE_Y(s);
+    if (s & VIOGPU_GATE_PENDING) {
+        Ext->CursorMovePending = TRUE;
+    }
+    if (Ext->QueuesLive) {
+        ViogpuReclaimCursor(c);
+    }
+    return TRUE;
+}
+
+/*
+ * Give the cursor queue back, with the latest position, and open the gate if
+ * a plain move is all that can happen next: the pointer shown, its shape on
+ * the host, and nothing of the miniport's waiting to be sent. Lock held.
+ */
+static VOID
+ViogpuCursorRelease(
+    PVIOGPU_DEVICE_EXTENSION Ext
+    )
+{
+    VIOGPU_CURSOR_SHARED *c = &Ext->Shared->Cursor;
+    BOOLEAN open = (BOOLEAN)(Ext->SharedCursorEnabled && Ext->QueuesLive && Ext->ModeActive &&
+                             Ext->CursorVisible && Ext->CursorShapeOnHost &&
+                             !Ext->CursorTransferInFlight && !Ext->CursorShapeDirty &&
+                             !Ext->CursorUpdatePending && !Ext->CursorMovePending);
+    LONGLONG s = ViogpuGateRead(c);
+    LONGLONG n;
+    LONGLONG seen;
+
+    if (open) {
+        VideoPortZeroMemory(c->Move, sizeof(c->Move));
+        c->Move[0] = VIRTIO_GPU_CMD_MOVE_CURSOR;
+        c->Move[10] = VIOGPU_CURSOR_RESOURCE;
+        c->Move[VIOGPU_MOVE_HOT_X] = Ext->CursorHotX;
+        c->Move[VIOGPU_MOVE_HOT_Y] = Ext->CursorHotY;
+    }
+    /* Nobody else changes the gate while it is BUSY; the loop is only care. */
+    for (;;) {
+        n = (s & ~(LONGLONG)(VIOGPU_GATE_BUSY | VIOGPU_GATE_WANT | VIOGPU_GATE_OPEN |
+                             VIOGPU_GATE_PENDING | VIOGPU_GATE_POS_MASK)) |
+            (LONGLONG)VIOGPU_GATE_PACK(Ext->CursorX, Ext->CursorY) |
+            (open ? (LONGLONG)VIOGPU_GATE_OPEN : 0);
+        seen = _InterlockedCompareExchange64(&c->Gate, n, s);
+        if (seen == s) {
+            break;
+        }
+        s = seen;
+    }
+}
+
+/*
+ * Close the gate and forget the queue's state, for a device reset or a lost
+ * device. The display driver only sends from DrvMovePointer, which GDI does
+ * not run alongside the mode changes and resets that call this. Any IRQL.
+ */
+static VOID
+ViogpuCursorClose(
+    PVIOGPU_DEVICE_EXTENSION Ext
+    )
+{
+    VIOGPU_CURSOR_SHARED *c;
+    LONGLONG s;
+    LONGLONG seen;
+
+    if (Ext->Shared == NULL) {
+        return;
+    }
+    c = &Ext->Shared->Cursor;
+    s = ViogpuGateRead(c);
+    for (;;) {
+        seen = _InterlockedCompareExchange64(&c->Gate, s & (LONGLONG)VIOGPU_GATE_POS_MASK, s);
+        if (seen == s) {
+            break;
+        }
+        s = seen;
+    }
+    c->InFlight = 0;
+}
+
+/*
  * Send the next cursor command if the cursor queue is free: UPDATE_CURSOR if
  * the shape or visibility changed, else MOVE_CURSOR if only the position did.
  * One command is in flight at a time and only the latest state is kept.
- * Lock held.
+ * The queue runs without interrupts (ViogpuSetupQueue); only when a command
+ * has to wait for the one in flight is the device asked for one, so that the
+ * DPC sends it. Lock held, gate BUSY.
  */
 static VOID
 ViogpuKickCursor(
@@ -878,15 +1057,40 @@ ViogpuKickCursor(
     )
 {
     VIOGPU_QUEUE *q = &Ext->Queue[VIRTIO_GPU_QUEUE_CURSOR];
+    VIOGPU_CURSOR_SHARED *c = &Ext->Shared->Cursor;
     VIRTIO_GPU_UPDATE_CURSOR *cmd =
         (VIRTIO_GPU_UPDATE_CURSOR *)(Ext->FlushBuf + VIOGPU_CURSOR_CMD);
     BOOLEAN visible;
     USHORT availIdx;
+    LONG fence = 0;
 
-    if (!Ext->QueuesLive || !Ext->ModeActive || Ext->CursorQueueInFlight ||
+    if (!Ext->QueuesLive || !Ext->ModeActive ||
         (!Ext->CursorUpdatePending && !Ext->CursorMovePending)) {
         return;
     }
+    ViogpuReclaimCursor(c);
+    if (c->InFlight) {
+        /*
+         * Ask for an interrupt, then look again: the device may have finished
+         * before it could see the flag, and would then not interrupt. The
+         * locked exchange keeps the flag's store ahead of the second look.
+         */
+        q->Avail->Flags = 0;
+        _InterlockedExchange(&fence, 1);
+        ViogpuReclaimCursor(c);
+        if (c->InFlight) {
+#if DBG
+            static ULONG waits;
+
+            waits++;
+            if ((waits & (waits - 1)) == 0) {
+                ViogpuLog(("cursor: %u commands waited for an interrupt\n", waits));
+            }
+#endif
+            return;
+        }
+    }
+    q->Avail->Flags = VRING_AVAIL_F_NO_INTERRUPT;
 
     /* Never show pixels the host has not been given yet. */
     visible = (BOOLEAN)(Ext->CursorVisible && Ext->CursorShapeOnHost);
@@ -904,18 +1108,25 @@ ViogpuKickCursor(
     Ext->CursorUpdatePending = FALSE;
     Ext->CursorMovePending = FALSE;
 
-    /* The device writes no response on this queue, so one descriptor. */
-    q->Desc[0].Addr = Ext->FlushBufPa + VIOGPU_CURSOR_CMD;
-    q->Desc[0].Len = sizeof(*cmd);
-    q->Desc[0].Flags = 0;
-    q->Desc[0].Next = 0;
-
     availIdx = q->Avail->Idx;
     q->Avail->Ring[availIdx % q->Size] = 0;
     q->Avail->Idx = (USHORT)(availIdx + 1);
     VideoPortWriteRegisterUshort(q->Notify, q->Index);
 
-    Ext->CursorQueueInFlight = TRUE;
+    c->InFlight = 1;
+    Ext->CursorSends++;
+}
+
+/* Take the cursor queue, send what waits, give it back. Lock held. */
+static VOID
+ViogpuCursorRun(
+    PVIOGPU_DEVICE_EXTENSION Ext
+    )
+{
+    if (ViogpuCursorTake(Ext)) {
+        ViogpuKickCursor(Ext);
+        ViogpuCursorRelease(Ext);
+    }
 }
 
 /*
@@ -962,16 +1173,21 @@ ViogpuSubmitCursorTransfer(
     Ext->CursorTransferInFlight = TRUE;
 }
 
-/* IOCTL_VIOGPU_SET_CURSOR: the display driver has written a new shape. */
+/*
+ * IOCTL_VIOGPU_SET_CURSOR: the display driver has written a new shape. The
+ * gate closes until the host has it.
+ */
 static VOID
 ViogpuSetCursor(
     PVIOGPU_DEVICE_EXTENSION Ext,
     const VIOGPU_CURSOR_SHAPE *Shape
     )
 {
+    BOOLEAN taken;
     UCHAR irql;
 
     VideoPortAcquireSpinLock(Ext, Ext->Lock, &irql);
+    taken = ViogpuCursorTake(Ext);
     Ext->CursorX = Shape->Pos.X;
     Ext->CursorY = Shape->Pos.Y;
     Ext->CursorVisible = (BOOLEAN)(Shape->Pos.Visible != 0);
@@ -982,10 +1198,16 @@ ViogpuSetCursor(
     if (!Ext->CursorTransferInFlight) {
         ViogpuSubmitCursorTransfer(Ext);
     }
+    if (taken) {
+        ViogpuCursorRelease(Ext);
+    }
     VideoPortReleaseSpinLock(Ext, Ext->Lock, irql);
 }
 
-/* IOCTL_VIOGPU_MOVE_CURSOR: new position, or show/hide. */
+/*
+ * IOCTL_VIOGPU_MOVE_CURSOR: new position, or show/hide. Also what the display
+ * driver calls after finding the gate marked WANT.
+ */
 static VOID
 ViogpuMoveCursor(
     PVIOGPU_DEVICE_EXTENSION Ext,
@@ -993,9 +1215,11 @@ ViogpuMoveCursor(
     )
 {
     BOOLEAN visible = (BOOLEAN)(Pos->Visible != 0);
+    BOOLEAN taken;
     UCHAR irql;
 
     VideoPortAcquireSpinLock(Ext, Ext->Lock, &irql);
+    taken = ViogpuCursorTake(Ext);
     if (visible != Ext->CursorVisible) {
         Ext->CursorVisible = visible;
         Ext->CursorUpdatePending = TRUE;
@@ -1006,7 +1230,10 @@ ViogpuMoveCursor(
         Ext->CursorX = Pos->X;
         Ext->CursorY = Pos->Y;
     }
-    ViogpuKickCursor(Ext);
+    if (taken) {
+        ViogpuKickCursor(Ext);
+        ViogpuCursorRelease(Ext);
+    }
     VideoPortReleaseSpinLock(Ext, Ext->Lock, irql);
 }
 
@@ -1023,6 +1250,7 @@ ViogpuDrain(
     )
 {
     VIOGPU_QUEUE *q = &Ext->Queue[VIRTIO_GPU_QUEUE_CONTROL];
+    VIOGPU_CURSOR_SHARED *cursor;
     ULONG id;
 
     if (!Ext->QueuesLive) {
@@ -1047,7 +1275,7 @@ ViogpuDrain(
             if (Ext->CursorShapeDirty) {
                 ViogpuSubmitCursorTransfer(Ext);
             }
-            ViogpuKickCursor(Ext);
+            ViogpuCursorRun(Ext);
             break;
 
         default:
@@ -1071,12 +1299,16 @@ ViogpuDrain(
         }
     }
 
-    /* Cursor queue: one command at a time, so any completion frees it. */
-    q = &Ext->Queue[VIRTIO_GPU_QUEUE_CURSOR];
-    if (q->LastUsed != q->Used->Idx) {
-        q->LastUsed = q->Used->Idx;
-        Ext->CursorQueueInFlight = FALSE;
-        ViogpuKickCursor(Ext);
+    /*
+     * Cursor queue: an interrupt is asked for only when a command waits
+     * behind the one in flight, the miniport's or one the display driver
+     * left (PENDING). A look without the gate is enough to decide; taking it
+     * settles the rest.
+     */
+    cursor = &Ext->Shared->Cursor;
+    if ((cursor->InFlight && *cursor->UsedIdx != cursor->LastUsed) ||
+        (ViogpuGateRead(cursor) & VIOGPU_GATE_PENDING)) {
+        ViogpuCursorRun(Ext);
     }
 }
 
@@ -1240,7 +1472,16 @@ ViogpuFlushControl(
         /* Turning them off takes effect when the slots are next disarmed. */
         Ext->SharedEnabled = (BOOLEAN)(Control->Shared != 0 && Ext->Shared != NULL);
     }
+    if (Control->SharedCursor != VIOGPU_HOLDOFF_KEEP) {
+        /* The gate opens or closes as the cursor queue is given back. */
+        Ext->SharedCursorEnabled = (BOOLEAN)(Control->SharedCursor != 0);
+        ViogpuCursorRun(Ext);
+    }
     sharedRequests = Ext->Shared != NULL ? (ULONG)Ext->Shared->Requests : 0;
+    Stats->SharedCursor = Ext->SharedCursorEnabled;
+    Stats->CursorMoves = (ULONG)Ext->Shared->Cursor.Moves;
+    Stats->CursorLeft = (ULONG)Ext->Shared->Cursor.Left;
+    Stats->CursorSends = Ext->CursorSends;
     Stats->HoldOffMs = Ext->HoldOffMs;
     Stats->BurstMaxMs = Ext->BurstMaxMs;
     Stats->Shared = Ext->SharedEnabled;
@@ -1255,6 +1496,8 @@ ViogpuFlushControl(
     ViogpuLog(("flush control: note %u, hold-off %u ms (burst %u ms, shared %u), %u requests (%u shared), %u submits, %u rects, %u timer\n",
                note, Stats->HoldOffMs, Stats->BurstMaxMs, Stats->Shared, Stats->Requests,
                Stats->SharedRequests, Stats->Submits, Stats->Rects, Stats->TimerFires));
+    ViogpuLog(("cursor: shared %u, %u moves sent by the display driver (%u left), %u sent here\n",
+               Stats->SharedCursor, Stats->CursorMoves, Stats->CursorLeft, Stats->CursorSends));
 }
 
 static VOID
@@ -1366,7 +1609,7 @@ ViogpuSubmitEx(
             Ext->NumPending = 0;
             ViogpuDropShared(Ext);
             Ext->CursorTransferInFlight = FALSE;
-            Ext->CursorQueueInFlight = FALSE;
+            ViogpuCursorClose(Ext);
             ViogpuLog(("command %04x timed out\n", cmd->Type));
             return FALSE;
         }
@@ -1767,6 +2010,7 @@ ViogpuSetMode(
     Ext->NumPending = 0;
     Ext->SourceOffset = 0;
     ViogpuDropShared(Ext);
+    ViogpuCursorRun(Ext);       /* closes the gate: no mode */
     VideoPortReleaseSpinLock(Ext, Ext->Lock, irql);
 
     /* A reset (text mode, power) leaves the device needing bring-up again. */
@@ -1827,7 +2071,7 @@ ViogpuSetMode(
     if (Ext->CursorShapeDirty && !Ext->CursorTransferInFlight) {
         ViogpuSubmitCursorTransfer(Ext);
     }
-    ViogpuKickCursor(Ext);
+    ViogpuCursorRun(Ext);
     VideoPortReleaseSpinLock(Ext, Ext->Lock, irql);
     ViogpuLog(("mode %u active\n", Index));
     return NO_ERROR;
@@ -2084,6 +2328,7 @@ ViogpuFindAdapter(
     ext->Shared = (VIOGPU_FLUSH_SHARED *)(ext->FlushBuf + VIOGPU_SHARED_OFFSET);
     VideoPortZeroMemory(ext->Shared, sizeof(*ext->Shared));
     ext->SharedEnabled = TRUE;
+    ext->SharedCursorEnabled = TRUE;
     KeInitializeTimer(ext->HoldOffTimer);
     KeInitializeDpc(ext->HoldOffDpc, ViogpuHoldOffDpc, ext);
     ext->TimerReady = TRUE;

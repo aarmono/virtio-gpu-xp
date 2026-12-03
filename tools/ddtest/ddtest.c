@@ -25,6 +25,13 @@
  * a 1x1 PatBlt into memory and one on the screen, at the default clock tick
  * and at 1 ms.
  *
+ * "ddtest pointer [count]" times SetCursorPos and SetCursor, which reach the
+ * driver's DrvMovePointer and DrvSetPointerShape, with the pointer shown and
+ * hidden and moves sent through the shared gate or the IOCTL, next to an
+ * escape that reaches the miniport. Then it moves the pointer while the host
+ * is busy with full-screen updates; QEMU's cursor trace must still end each
+ * burst at the position reported.
+ *
  * "ddtest stress [rounds]" tries to strand a rectangle in the shared flush
  * slots: random drawing, slots toggled, mode sets and clock changes, each
  * round ending in a grid that scripts\stress.ps1 checks in QEMU's screenshot.
@@ -186,6 +193,7 @@ FlushControl(
     control.Note = note;
     control.BurstMaxMs = VIOGPU_HOLDOFF_KEEP;
     control.Shared = VIOGPU_HOLDOFF_KEEP;
+    control.SharedCursor = VIOGPU_HOLDOFF_KEEP;
     result = ExtEscape(dc, VIOGPU_ESCAPE_FLUSH_CONTROL, sizeof(control), (LPCSTR)&control,
                        sizeof(*stats), (LPSTR)stats);
     ReleaseDC(NULL, dc);
@@ -339,6 +347,7 @@ FlushControlBurst(
     control.Note = 0;
     control.BurstMaxMs = burstMaxMs;
     control.Shared = shared;
+    control.SharedCursor = VIOGPU_HOLDOFF_KEEP;
     result = ExtEscape(dc, VIOGPU_ESCAPE_FLUSH_CONTROL, sizeof(control), (LPCSTR)&control,
                        sizeof(*stats), (LPSTR)stats);
     ReleaseDC(NULL, dc);
@@ -368,6 +377,7 @@ TimeCalls(
     control.Note = 0;
     control.BurstMaxMs = VIOGPU_HOLDOFF_KEEP;
     control.Shared = VIOGPU_HOLDOFF_KEEP;
+    control.SharedCursor = VIOGPU_HOLDOFF_KEEP;
 
     GdiFlush();
     QueryPerformanceFrequency(&frequency);
@@ -461,6 +471,268 @@ Calls(
     DeleteDC(mem);
     ReleaseDC(NULL, screen);
     Report("calls: done\n");
+    return 0;
+}
+
+/* ---- "ddtest pointer": what a pointer move and a shape change cost -------- */
+
+static LRESULT CALLBACK
+PointerWindowProc(
+    HWND window,
+    UINT message,
+    WPARAM wParam,
+    LPARAM lParam
+    )
+{
+    /* The test sets the shape itself; DefWindowProc would put the arrow back. */
+    if (message == WM_SETCURSOR) {
+        return TRUE;
+    }
+    return DefWindowProcA(window, message, wParam, lParam);
+}
+
+static void
+PointerPump(
+    void
+    )
+{
+    MSG msg;
+
+    while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) {
+        DispatchMessageA(&msg);
+    }
+}
+
+/* Read the counters; set whether the display driver sends moves itself unless KEEP. */
+static BOOL
+CursorControl(
+    ULONG sharedCursor,
+    VIOGPU_FLUSH_STATS *stats
+    )
+{
+    VIOGPU_FLUSH_CONTROL control;
+    HDC dc = GetDC(NULL);
+    int result;
+
+    control.HoldOffMs = VIOGPU_HOLDOFF_KEEP;
+    control.Note = 0;
+    control.BurstMaxMs = VIOGPU_HOLDOFF_KEEP;
+    control.Shared = VIOGPU_HOLDOFF_KEEP;
+    control.SharedCursor = sharedCursor;
+    result = ExtEscape(dc, VIOGPU_ESCAPE_FLUSH_CONTROL, sizeof(control), (LPCSTR)&control,
+                       sizeof(*stats), (LPSTR)stats);
+    ReleaseDC(NULL, dc);
+    return result > 0;
+}
+
+/* Microseconds per call of SetCursorPos (kind 0) or SetCursor (kind 1). */
+static double
+TimePointer(
+    int kind,
+    HCURSOR first,
+    HCURSOR second,
+    DWORD count
+    )
+{
+    LARGE_INTEGER frequency;
+    LARGE_INTEGER t0;
+    LARGE_INTEGER t1;
+    DWORD i;
+
+    QueryPerformanceFrequency(&frequency);
+    QueryPerformanceCounter(&t0);
+    for (i = 0; i < count; i++) {
+        if (kind == 0) {
+            SetCursorPos(300 + (int)(i % 64), 300 + (int)(i & 1));
+        } else {
+            SetCursor((i & 1) ? second : first);
+        }
+    }
+    QueryPerformanceCounter(&t1);
+    return (double)(t1.QuadPart - t0.QuadPart) * 1e6 / (double)frequency.QuadPart / (double)count;
+}
+
+/*
+ * Time the two pointer calls GDI passes to the display driver: SetCursorPos,
+ * which reaches DrvMovePointer, and SetCursor between two shapes, which
+ * reaches DrvSetPointerShape. Each is also timed with the pointer hidden, when
+ * GDI leaves the driver out, and an escape that reaches the miniport is timed
+ * for comparison. A topmost window under the pointer keeps the shape ours.
+ */
+static int
+Pointer(
+    DWORD count
+    )
+{
+    static const char *const names[2] = { "SetCursorPos", "SetCursor" };
+    HDC screen = GetDC(NULL);
+    WNDCLASSA windowClass;
+    HWND window;
+    HCURSOR shapes[3][2];
+    static const char *const shapeNames[3] = { "arrow/ibeam", "arrow/cross", "ibeam/cross" };
+    VIOGPU_FLUSH_STATS original;
+    VIOGPU_FLUSH_STATS before;
+    VIOGPU_FLUSH_STATS after;
+    int s;
+    int tick;
+
+    ZeroMemory(&windowClass, sizeof(windowClass));
+    windowClass.lpfnWndProc = PointerWindowProc;
+    windowClass.hInstance = GetModuleHandleA(NULL);
+    windowClass.hbrBackground = (HBRUSH)GetStockObject(WHITE_BRUSH);
+    windowClass.lpszClassName = "ddtest-pointer";
+    RegisterClassA(&windowClass);
+    window = CreateWindowExA(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, "ddtest-pointer", "", WS_POPUP | WS_VISIBLE,
+                             0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN),
+                             NULL, NULL, windowClass.hInstance, NULL);
+    if (window == NULL) {
+        Report("pointer: CreateWindowEx failed: %lu\n", GetLastError());
+        return 1;
+    }
+    SetForegroundWindow(window);
+    SetCursorPos(300, 300);
+    Sleep(200);
+    PointerPump();
+
+    shapes[0][0] = LoadCursor(NULL, IDC_ARROW);
+    shapes[0][1] = LoadCursor(NULL, IDC_IBEAM);
+    shapes[1][0] = LoadCursor(NULL, IDC_ARROW);
+    shapes[1][1] = LoadCursor(NULL, IDC_CROSS);
+    shapes[2][0] = LoadCursor(NULL, IDC_IBEAM);
+    shapes[2][1] = LoadCursor(NULL, IDC_CROSS);
+
+    if (!CursorControl(VIOGPU_HOLDOFF_KEEP, &original)) {
+        Report("pointer: the driver does not support the flush control escape\n");
+        return 1;
+    }
+    Report("pointer: %lu calls each, moves without the IOCTL %s\n", count, original.SharedCursor ? "on" : "off");
+    Report("tick call         shapes       pointer  path      us/call  driver  left  miniport\n");
+    for (tick = 0; tick < 2; tick++) {
+        if (tick) {
+            timeBeginPeriod(1);
+        }
+        Sleep(300);
+        Report("%-4s %-12s %-12s %-8s %-6s %10.1f\n", tick ? "1ms" : "def", "escape-ioctl", "-", "-", "-",
+               TimeCalls(CALLS_IOCTL, screen, NULL, count));
+        for (s = 0; s < 2; s++) {
+            /* SetCursorPos: gate, IOCTL, hidden. SetCursor: three pairs, shown and hidden. */
+            int variants = s == 0 ? 3 : 6;
+            int v;
+
+            for (v = 0; v < variants; v++) {
+                int pair = s == 0 ? 0 : v % 3;
+                BOOL hidden = s == 0 ? v == 2 : v >= 3;
+                ULONG gate = s == 0 && v == 1 ? 0 : original.SharedCursor;
+                double us;
+
+                CursorControl(gate, &before);
+                SetCursor(shapes[pair][0]);
+                if (hidden) {
+                    ShowCursor(FALSE);
+                }
+                PointerPump();
+                Sleep(100);
+                CursorControl(VIOGPU_HOLDOFF_KEEP, &before);
+                us = TimePointer(s, shapes[pair][0], shapes[pair][1], s == 0 ? count : count / 4);
+                Sleep(100);
+                CursorControl(original.SharedCursor, &after);
+                if (hidden) {
+                    ShowCursor(TRUE);
+                }
+                PointerPump();
+                Report("%-4s %-12s %-12s %-8s %-6s %10.1f %7lu %5lu %9lu\n", tick ? "1ms" : "def", names[s],
+                       s == 0 ? "-" : shapeNames[pair], hidden ? "hidden" : "shown", gate ? "gate" : "ioctl", us,
+                       after.CursorMoves - before.CursorMoves, after.CursorLeft - before.CursorLeft,
+                       after.CursorSends - before.CursorSends);
+                Sleep(100);
+            }
+        }
+        if (tick) {
+            timeEndPeriod(1);
+        }
+    }
+
+    /*
+     * Moves while the host is busy with full-screen updates, so that a move
+     * can find the one before still on the cursor queue. The last move must
+     * reach the host all the same: QEMU's cursor trace should end at the
+     * position reported here, less the hot spot.
+     */
+    {
+        HDC dc = GetDC(window);
+        int width = GetSystemMetrics(SM_CXSCREEN);
+        int height = GetSystemMetrics(SM_CYSCREEN);
+        LARGE_INTEGER frequency;
+        LARGE_INTEGER t0;
+        LARGE_INTEGER t1;
+        DWORD i;
+        int round;
+
+        SetCursor(shapes[0][0]);
+        QueryPerformanceFrequency(&frequency);
+        for (round = 0; round < 4; round++) {
+            int x = 0;
+            int y = 0;
+
+            CursorControl(VIOGPU_HOLDOFF_KEEP, &before);
+            QueryPerformanceCounter(&t0);
+            for (i = 0; i < count / 4; i++) {
+                if (i % 4 == 0) {
+                    PatBlt(dc, 0, 0, width, height, (i & 4) ? WHITENESS : BLACKNESS);
+                    GdiFlush();
+                }
+                x = 200 + (int)((i * 37 + (DWORD)round * 101) % 400);
+                y = 200 + (int)((i * 53) % 300);
+                SetCursorPos(x, y);
+            }
+            QueryPerformanceCounter(&t1);
+            Sleep(1000);
+            CursorControl(VIOGPU_HOLDOFF_KEEP, &after);
+            Report("busy round %d: %lu moves, %.1f us each with a fill every 4, last at %d,%d; "
+                   "driver %lu, left %lu, miniport %lu\n", round,
+                   count / 4, (double)(t1.QuadPart - t0.QuadPart) * 1e6 / (double)frequency.QuadPart /
+                   (double)(count / 4), x, y, after.CursorMoves - before.CursorMoves,
+                   after.CursorLeft - before.CursorLeft, after.CursorSends - before.CursorSends);
+        }
+        /*
+         * Moves and shape changes in turn, so that the miniport's
+         * UPDATE_CURSOR can find a move of the display driver's still on the
+         * queue and the other way round. The trace must end at the last
+         * position, as an update with the last shape's hot spot.
+         */
+        {
+            DWORD mixed = count / 2;
+            int x = 0;
+            int y = 0;
+
+            CursorControl(VIOGPU_HOLDOFF_KEEP, &before);
+            QueryPerformanceCounter(&t0);
+            for (i = 0; i < mixed; i++) {
+                if (i % 8 == 0) {
+                    PatBlt(dc, 0, 0, width, height, (i & 8) ? WHITENESS : BLACKNESS);
+                    GdiFlush();
+                }
+                x = 250 + (int)(i % 300);
+                y = 250 + (int)((i * 7) % 200);
+                SetCursorPos(x, y);
+                SetCursor((i & 1) ? shapes[0][1] : shapes[0][0]);
+            }
+            QueryPerformanceCounter(&t1);
+            Sleep(1000);
+            CursorControl(VIOGPU_HOLDOFF_KEEP, &after);
+            Report("mixed: %lu moves and shape changes, %.1f us a pair, last at %d,%d with the %s; "
+                   "driver %lu, left %lu, miniport %lu\n", mixed,
+                   (double)(t1.QuadPart - t0.QuadPart) * 1e6 / (double)frequency.QuadPart / (double)mixed,
+                   x, y, ((mixed - 1) & 1) ? "ibeam" : "arrow", after.CursorMoves - before.CursorMoves,
+                   after.CursorLeft - before.CursorLeft, after.CursorSends - before.CursorSends);
+        }
+        ReleaseDC(window, dc);
+    }
+
+    SetCursor(LoadCursor(NULL, IDC_ARROW));
+    DestroyWindow(window);
+    ReleaseDC(NULL, screen);
+    Report("pointer: done\n");
     return 0;
 }
 
@@ -3030,6 +3302,7 @@ main(
     BOOL paths = argc > 1 && lstrcmpiA(argv[1], "paths") == 0;
     BOOL callsMode = argc > 1 && lstrcmpiA(argv[1], "calls") == 0;
     BOOL stressMode = argc > 1 && lstrcmpiA(argv[1], "stress") == 0;
+    BOOL pointerMode = argc > 1 && lstrcmpiA(argv[1], "pointer") == 0;
     DWORD started;
     int cycle;
     LPDIRECTDRAW7 dd = NULL;
@@ -3046,6 +3319,15 @@ main(
         int result = Calls(argc > 2 && atoi(argv[2]) > 0 ? (DWORD)atoi(argv[2]) : 20000);
 
         Sleep(60000);
+        if (g_log != NULL) {
+            fclose(g_log);
+        }
+        return result;
+    }
+
+    if (pointerMode) {
+        int result = Pointer(argc > 2 && atoi(argv[2]) > 0 ? (DWORD)atoi(argv[2]) : 4000);
+
         if (g_log != NULL) {
             fclose(g_log);
         }

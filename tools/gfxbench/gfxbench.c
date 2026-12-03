@@ -843,6 +843,7 @@ FlushControl(
     control.Note = 0;
     control.BurstMaxMs = burstMaxMs;
     control.Shared = g_shared;
+    control.SharedCursor = VIOGPU_HOLDOFF_KEEP;
     return ExtEscape(b->dc, VIOGPU_ESCAPE_FLUSH_CONTROL, sizeof(control), (LPCSTR)&control,
                      sizeof(*stats), (LPSTR)stats) > 0;
 }

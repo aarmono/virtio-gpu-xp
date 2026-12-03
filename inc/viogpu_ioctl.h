@@ -84,6 +84,7 @@ typedef struct _VIOGPU_FLUSH_CONTROL {
     ULONG Note;         /* written to the debug log with the counters */
     ULONG BurstMaxMs;   /* longest hold-off during a burst; at or below HoldOffMs keeps it fixed; KEEP leaves it */
     ULONG Shared;       /* 1 lets the display driver use the shared slots (below), 0 stops it; KEEP leaves it */
+    ULONG SharedCursor; /* 1 lets the display driver send pointer moves itself (below), 0 stops it; KEEP leaves it */
 } VIOGPU_FLUSH_CONTROL;
 
 typedef struct _VIOGPU_FLUSH_STATS {
@@ -96,6 +97,10 @@ typedef struct _VIOGPU_FLUSH_STATS {
     ULONG Rects;        /* rectangles in those batches */
     ULONG TimerFires;   /* hold-off timer expiries */
     ULONG SourceOffset; /* where the host reads the screen from (DESIGN.md 12.4), for ddtest flip */
+    ULONG SharedCursor; /* in effect after this call */
+    ULONG CursorMoves;  /* MOVE_CURSOR commands the display driver sent itself */
+    ULONG CursorLeft;   /* moves it left for the miniport, the queue being busy */
+    ULONG CursorSends;  /* cursor commands the miniport sent */
 } VIOGPU_FLUSH_STATS;
 
 /* The same for user mode, through ExtEscape, with the same two structures. */
@@ -121,9 +126,68 @@ typedef struct _VIOGPU_FLUSH_STATS {
 #define VIOGPU_SLOT_ARMED       0x8000000000000000ULL
 #define VIOGPU_SLOT_COORD_MAX   0x7FFF
 
+/*
+ * Pointer moves without the IOCTL (DESIGN.md 5.5). The display driver sends
+ * a plain MOVE_CURSOR on the cursor queue itself, through the ring and the
+ * notify register the miniport describes here, while the miniport keeps the
+ * gate open: the pointer shown, its shape on the host, nothing else waiting.
+ * Everything else (shape, show, hide) still goes through the IOCTLs.
+ *
+ * The gate is one 64-bit word changed only by compare-exchange. Either side
+ * takes the cursor queue by setting BUSY and gives it back by clearing it.
+ * The display driver takes it only while OPEN; the miniport, finding it BUSY
+ * (its DPC can interrupt the display driver), sets WANT instead and leaves,
+ * and the display driver then calls IOCTL_VIOGPU_MOVE_CURSOR, which lets the
+ * miniport do what it came for. The low 32 bits hold the pointer's latest
+ * hot spot position, 16 signed bits each, written by whoever holds BUSY.
+ *
+ * The queue runs without interrupts. A command is complete once the used
+ * index passes LastUsed. If the last command is still in flight, the sender
+ * asks for an interrupt, looks again, and if it is still in flight the
+ * display driver leaves PENDING for the miniport's DPC to send the latest
+ * position, as the miniport does with its own commands.
+ */
+#define VIOGPU_GATE_OPEN        0x8000000000000000ULL
+#define VIOGPU_GATE_BUSY        0x4000000000000000ULL
+#define VIOGPU_GATE_WANT        0x2000000000000000ULL
+#define VIOGPU_GATE_PENDING     0x1000000000000000ULL
+#define VIOGPU_GATE_POS_MASK    0x00000000FFFFFFFFULL
+#define VIOGPU_GATE_PACK(x, y)  ((ULONGLONG)(USHORT)(SHORT)(x) | ((ULONGLONG)(USHORT)(SHORT)(y) << 16))
+#define VIOGPU_GATE_X(g)        ((LONG)(SHORT)(USHORT)((ULONGLONG)(g) & 0xFFFF))
+#define VIOGPU_GATE_Y(g)        ((LONG)(SHORT)(USHORT)(((ULONGLONG)(g) >> 16) & 0xFFFF))
+#define VIOGPU_GATE_POS_MAX     0x7FFF
+
+/* VIRTIO_GPU_UPDATE_CURSOR as 32-bit words; the position is the image's top-left corner. */
+#define VIOGPU_MOVE_WORDS       14
+#define VIOGPU_MOVE_X           7
+#define VIOGPU_MOVE_Y           8
+#define VIOGPU_MOVE_HOT_X       11
+#define VIOGPU_MOVE_HOT_Y       12
+
+#define VIOGPU_RING_NO_INTERRUPT 1  /* VRING_AVAIL_F_NO_INTERRUPT */
+
+typedef struct _VIOGPU_CURSOR_SHARED {
+    volatile LONGLONG Gate;
+    ULONG Move[VIOGPU_MOVE_WORDS];  /* a MOVE_CURSOR for the current shape, valid while OPEN */
+    /* The cursor queue, set up once the device runs; used only with BUSY held. */
+    volatile ULONG *Command;        /* the command buffer descriptor 0 points at */
+    volatile USHORT *AvailFlags;
+    volatile USHORT *AvailIdx;
+    volatile USHORT *AvailRing;
+    volatile USHORT *UsedIdx;
+    volatile USHORT *Notify;
+    USHORT QueueSize;
+    USHORT QueueIndex;
+    USHORT LastUsed;
+    USHORT InFlight;
+    volatile LONG Moves;            /* only the display driver writes these two */
+    volatile LONG Left;
+} VIOGPU_CURSOR_SHARED;
+
 typedef struct _VIOGPU_FLUSH_SHARED {
     volatile LONGLONG Slot[VIOGPU_SHARED_SLOTS];
     volatile LONG Requests;     /* rectangles the display driver merged into a slot */
+    VIOGPU_CURSOR_SHARED Cursor;
 } VIOGPU_FLUSH_SHARED;
 
 #define VIOGPU_SLOT_PACK(l, t, r, b) \

@@ -59,6 +59,114 @@ vSendMove(
                        NULL, 0, &cjReturned);
 }
 
+/* The cursor queue's command is complete once the used index passes it. Gate BUSY. */
+static VOID
+vReclaimCursor(
+    VIOGPU_CURSOR_SHARED *pc
+    )
+{
+    if (pc->InFlight && *pc->UsedIdx != pc->LastUsed) {
+        pc->LastUsed = *pc->UsedIdx;
+        pc->InFlight = 0;
+    }
+}
+
+/*
+ * Send a move without the IOCTL (DESIGN.md 5.5): if the miniport has the
+ * gate open, take the cursor queue and put a MOVE_CURSOR on it, or, if the
+ * last command is still in flight, leave the position for the miniport,
+ * which then gets an interrupt. Returns FALSE if the IOCTL must do it.
+ */
+static BOOL
+bSharedMove(
+    PPDEV ppdev,
+    LONG x,
+    LONG y
+    )
+{
+    VIOGPU_CURSOR_SHARED *pc;
+    LONGLONG llOld;
+    LONGLONG llNew;
+    LONGLONG llSeen;
+    LONGLONG llFence = 0;
+    BOOL bLeave = FALSE;
+    USHORT usIdx;
+    ULONG i;
+
+    if (ppdev->pShared == NULL || x < 0 || y < 0 || x > VIOGPU_GATE_POS_MAX || y > VIOGPU_GATE_POS_MAX) {
+        return FALSE;
+    }
+    pc = &ppdev->pShared->Cursor;
+
+    /* Take the queue: OPEN and not BUSY, else the IOCTL. */
+    llOld = _InterlockedCompareExchange64(&pc->Gate, 0, 0);
+    for (;;) {
+        if ((llOld & (LONGLONG)(VIOGPU_GATE_OPEN | VIOGPU_GATE_BUSY)) != (LONGLONG)VIOGPU_GATE_OPEN) {
+            return FALSE;
+        }
+        llNew = (llOld & ~(LONGLONG)VIOGPU_GATE_POS_MASK) | (LONGLONG)VIOGPU_GATE_BUSY |
+                (LONGLONG)VIOGPU_GATE_PACK(x, y);
+        llSeen = _InterlockedCompareExchange64(&pc->Gate, llNew, llOld);
+        if (llSeen == llOld) {
+            break;
+        }
+        llOld = llSeen;
+    }
+
+    vReclaimCursor(pc);
+    if (pc->InFlight) {
+        /* Ask for an interrupt, then look again (the locked op orders the two). */
+        *pc->AvailFlags = 0;
+        _InterlockedCompareExchange64(&llFence, 0, 0);
+        vReclaimCursor(pc);
+        if (pc->InFlight) {
+            bLeave = TRUE;
+        }
+    }
+
+    if (!bLeave) {
+        *pc->AvailFlags = VIOGPU_RING_NO_INTERRUPT;
+        /* Descriptor 0 points at the command buffer; the miniport set it up. */
+        for (i = 0; i < VIOGPU_MOVE_WORDS; i++) {
+            pc->Command[i] = pc->Move[i];
+        }
+        pc->Command[VIOGPU_MOVE_X] = (ULONG)(x - (LONG)pc->Move[VIOGPU_MOVE_HOT_X]);
+        pc->Command[VIOGPU_MOVE_Y] = (ULONG)(y - (LONG)pc->Move[VIOGPU_MOVE_HOT_Y]);
+        usIdx = *pc->AvailIdx;
+        pc->AvailRing[usIdx % pc->QueueSize] = 0;
+        *pc->AvailIdx = (USHORT)(usIdx + 1);
+        *pc->Notify = pc->QueueIndex;
+        pc->InFlight = 1;
+        pc->Moves++;
+    } else {
+        pc->Left++;
+    }
+
+    /*
+     * Give the queue back. A move left behind is PENDING for the miniport's
+     * DPC, unless the miniport already came by (WANT): then the IOCTL below
+     * hands it the position directly. A move sent supersedes one left before.
+     */
+    llOld = llNew;
+    for (;;) {
+        llNew = llOld & ~(LONGLONG)(VIOGPU_GATE_BUSY | VIOGPU_GATE_WANT);
+        if (!bLeave) {
+            llNew &= ~(LONGLONG)VIOGPU_GATE_PENDING;
+        } else if (!(llOld & (LONGLONG)VIOGPU_GATE_WANT)) {
+            llNew |= (LONGLONG)VIOGPU_GATE_PENDING;
+        }
+        llSeen = _InterlockedCompareExchange64(&pc->Gate, llNew, llOld);
+        if (llSeen == llOld) {
+            break;
+        }
+        llOld = llSeen;
+    }
+    if (llOld & (LONGLONG)VIOGPU_GATE_WANT) {
+        vSendMove(ppdev, x, y, TRUE);
+    }
+    return TRUE;
+}
+
 /*
  * Monochrome pointer: psoMask holds the AND rows followed by the XOR rows.
  *   AND 0, XOR 0: black      AND 0, XOR 1: white
@@ -405,6 +513,9 @@ DrvMovePointer(
         return;
     }
 
-    /* x == -1 means hide. */
+    /* x == -1 means hide, which the miniport does. */
+    if (x != -1 && bSharedMove(ppdev, x, y)) {
+        return;
+    }
     vSendMove(ppdev, x, y, x != -1);
 }
