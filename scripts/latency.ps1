@@ -47,7 +47,9 @@ param(
     [int]$BootSeconds = 75,
     [string]$OutDir,
     # More QEMU arguments for every boot, such as '-machine kernel-irqchip=on'.
-    [string]$QemuArgs = ''
+    [string]$QemuArgs = '',
+    # More -display gtk options, such as 'gl=on'.
+    [string]$GtkOptions = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -120,6 +122,17 @@ function Read-Latency([string]$path) {
     }
 }
 
+# The probe reads the screen, which fails while the session is locked or the
+# display is off; every trial would then come back unseen.
+function Assert-ScreenReadable {
+    Add-Type -AssemblyName System.Drawing
+    $bitmap = New-Object System.Drawing.Bitmap 1, 1
+    $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+    try { $graphics.CopyFromScreen(0, 0, 0, 0, $bitmap.Size) }
+    catch { throw 'The screen cannot be read (is the session locked?). Unlock it and keep it visible for the run.' }
+    finally { $graphics.Dispose(); $bitmap.Dispose() }
+}
+
 $results = @()
 foreach ($device in $Vga) {
     # Only this driver has these settings. Each is (hold-off, burst cap,
@@ -143,11 +156,12 @@ foreach ($device in $Vga) {
                 $arguments = ' ' + ((@($h, $m, $s) | ForEach-Object { if ($null -ne $_) { "$_" } else { '-' } }) -join ' ')
             }
             $csv = Join-Path $OutDir "$device-$display$suffix.csv"
+            Assert-ScreenReadable
             Write-Host "== $device on $display$label"
             # GTK zooms virtio-gpu's screen to fit its window by default (QEMU does
             # that for devices that take the host's size hints); show it 1:1 like
             # the others, or the marker is scaled and cannot be read.
-            $options = if ($display -eq 'gtk') { 'zoom-to-fit=off' } else { '' }
+            $options = if ($display -eq 'gtk') { 'zoom-to-fit=off' + $(if ($GtkOptions) { ",$GtkOptions" }) } else { '' }
             $started = Start-TestVm -Vga $device -Disk $Disk -Config fre -Display $display -DisplayOptions $options `
                 -ExtraArgs "-serial tcp:127.0.0.1:$serialPort,server=on,wait=off $QemuArgs"
             Write-Host "   $started"

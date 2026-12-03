@@ -196,6 +196,9 @@ public static class LatencyProbe
     {
         using (log = new StreamWriter(outPath, false, Encoding.ASCII)) {
             clock = Stopwatch.StartNew();
+            // Wall-clock time (Unix milliseconds) at 0 on this file's clock, to line
+            // events up with QEMU's own trace (-msg timestamp=on).
+            Write(string.Format("# clock {0:F3}", (DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalMilliseconds));
             Thread serial = new Thread(SerialThread);
             serial.IsBackground = true;
             serial.Start(serialPort);

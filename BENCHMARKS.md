@@ -12,7 +12,7 @@ The same benchmarks ran on two hosts:
 On the physical host:
 
 - **This driver is fastest at everything in an SDL window**: a keystroke in 15 ms median, a scroll or full-screen redraw in 19–21 ms and a dialog-sized repaint in 27 ms, against 26–150 ms for QXL and std VGA. It is the only device that shows a 60 frame-a-second animation at close to 60 frames a second in SDL; QEMU reads std VGA and QXL (without a SPICE client) only on its 30 ms display refresh, so they top out near 33.
-- **On GTK it is fastest at the repaint, full-screen redraws and the animation's latency, but slower for a keystroke** (25 ms, against 19 for QXL and std VGA), and level with QXL on a scroll. Its own SDL figures show the guest is not the cause: the extra time is in how QEMU's GTK window presents virtio-gpu.
+- **On GTK it is fastest at the repaint, full-screen redraws and the animation's latency, but slower for a keystroke** (25 ms, against 19 for QXL and std VGA), and level with QXL on a scroll. Its own SDL figures show the guest is not the cause. The extra time is in how QEMU's GTK window presents virtio-gpu: GTK paints a change at its next frame, about one refresh after SDL would ([details](#gtk-against-sdl)).
 - **A dialog-sized repaint used to be slow because of the trips to the host and the miniport, not GDI.** In the first run on this host, the repaint of about 110 calls took 108 ms in the guest and 118 ms to reach an SDL window, against about 60 ms for QXL and std VGA. Two fixes followed (DESIGN.md section 8):
   - **Fewer batches.** With the guest's clock at 1 ms ticks, the flush hold-off let a batch go to the host every millisecond, and under SDL each stalled the guest about 1.25 ms while QEMU presented the window. A hold-off that grows during a burst brought the repaint to 80 ms ([details](#the-flush-hold-off-and-the-repaint)).
   - **No IOCTL per call.** Each call's `EngDeviceIoControl` to the miniport cost about 190 µs. The display driver now leaves its rectangle in shared memory while a batch is pending. The repaint now takes 3–6 ms in the guest and reaches the window in 22–27 ms under SDL and 26–30 ms under GTK, ahead of QXL and std VGA, with single changes unchanged ([details](#the-per-call-ioctl-and-the-shared-slots)).
@@ -227,13 +227,44 @@ Throughput of this driver in frames per second in the guest, medians of three pa
 
 - **The guest's drawing time drops to a fifth or less**: 0.3 ms instead of 3.1 for a keystroke under SDL, 1.1 instead of 6.0 for a full-screen redraw. This was the open question from the latency run, why a keystroke took this driver 3–4 ms in the guest against 0.2–0.3 for QXL and std VGA. It was not the drawing: it was the exits to QEMU's APIC. Not measured, but a likely reason they cost milliseconds and not microseconds: QEMU's user-space APIC needs QEMU's global lock, which the main thread holds while it presents a frame, so every interrupt the guest takes during a present waits for it.
 - **The SDL window shows changes 1.5–6 ms sooner**, the repaint most (24.3 to 18.0 ms). The animation's median went from 12.6 to 15.0 ms at the same 60 frames a second. That is within the frame phase seen between runs before.
-- **Under GTK the gain is lost in the noise.** Both GTK runs here were 5–13 ms slower than the [main run](#latency-milliseconds-median--90th-percentile-40-trials-each), whatever the APIC.
+- **Under GTK the gain is lost in the noise.** This driver's GTK trials here were 2–13 ms slower than in the [main run](#latency-milliseconds-median--90th-percentile-40-trials-each) in both settings, so the APIC is not the cause. std VGA's GTK trials were 3–13 ms slower too, with a driver that has not changed. QXL's were within 2 ms, apart from its animation.
 - **Small GDI calls lose about 30% of their throughput.** IRQL changes become Hyper-V intercepts (about 1 µs a spin lock, from 0.05), and each text, fill or line call pays a few of them in GDI and win32k. The large workloads barely change. This driver still leads every workload by the same wide margin.
-- **QXL and std VGA**: within run-to-run variation of the [main run](#latency-milliseconds-median--90th-percentile-40-trials-each), apart from std VGA's GTK key and repaint (27.4 and 48.6 ms, against 19.4 and 35.8). Those trials are slower for every device in this session's GTK runs. Their guest times did not change, so their drawing does not wait on these APIC exits the way this driver's does.
+- **QXL and std VGA**: within run-to-run variation of the [main run](#latency-milliseconds-median--90th-percentile-40-trials-each), apart from std VGA under GTK: 8–13 ms slower on the key, repaint, scroll and full trials (for example, a key in 27.4 ms against 19.4), the same slowdown as this driver's GTK runs above. Their guest times did not change, so their drawing does not wait on these APIC exits the way this driver's does.
 
 For a local window, `-machine kernel-irqchip=on` is the better setting for this driver on a Windows host: everything a user sees gets faster, at the cost of GDI throughput the screen cannot show anyway. It has not been tested beyond these boots (hibernation, long sessions, other guests). The first attempt at this driver's SDL runs in both settings found no marker in the window. Captures of the window during the same workload showed it 1:1 and readable, and a second attempt worked in both settings, so the cause was probably something on the host's screen.
 
 Raw results: `vm\bench\irqchip-throughput-default\`, `vm\bench\irqchip-throughput-on\`, `vm\bench\irqchip-latency-default\` (GTK), `vm\bench\irqchip-latency-default-sdl\`, `vm\bench\irqchip-latency-on\` (GTK, QXL and std VGA) and `vm\bench\irqchip-latency-on-sdl\`. The bench disk before the driver update is kept as `vm\xp-bench-shared.qcow2`.
+
+### GTK against SDL
+
+This driver's single changes reach a GTK window 7–16 ms later than an SDL window, while QXL and std VGA show no such gap. To find where, `latency.ps1` ran with QEMU's `virtio_gpu_cmd_res_flush` and `gd_update` trace events and `-msg timestamp=on`. The probe now writes its wall-clock start to its CSV, so each trial lines up with QEMU's trace. Medians in milliseconds, default APIC, one run of 40 trials each:
+
+| Trial | Window | Start to last flush | Last flush to on screen | Total |
+|---|---|---:|---:|---:|
+| key | SDL | 4.8 | **10.6** | 15.3 |
+| key | GTK | 2.9 | **20.3** | 23.1 |
+| repaint | SDL | 9.2 | **11.6** | 23.3 |
+| repaint | GTK | 6.0 | **28.4** | 35.5 |
+| scroll | SDL | 8.9 | **10.5** | 19.8 |
+| scroll | GTK | 6.0 | **19.3** | 24.9 |
+| full | SDL | 7.1 | **12.4** | 19.7 |
+| full | GTK | 7.0 | **24.2** | 31.5 |
+
+The animation is left out: its frames come too close together to pair each one with its flush.
+
+- **The gap is all after the flush.** The guest and the device take the same time in both windows. QEMU calls GTK's `gd_update` in the same microsecond as each `RESOURCE_FLUSH`, so QEMU adds nothing on the way either.
+- **GTK takes about one refresh longer to show it.** From QEMU's source:
+  - SDL's `sdl2_2d_update` copies the change into its texture and presents at once, with vsync off. The compositor shows it at the next refresh, about 11 ms here.
+  - GTK's `gd_update` only queues a redraw, which GTK paints at its next frame-clock tick. The compositor shows that a refresh later still, about 20–28 ms here.
+- **QXL and std VGA have no gap because nothing is pushed for them.** QEMU reads them on its refresh timer:
+  - The timer runs every 30 ms under SDL; GTK sets it to the monitor's period (16 ms here, which the trace shows).
+  - The faster reads under GTK make up for GTK's later paint. This driver pushes every flush, so it gains nothing from the timer, and only SDL shows its changes at once.
+- **`-display gtk,gl=on` does not help**: 20–25 ms from the last flush, in the same run of trials.
+- **The driver cannot close the gap.** The wait is in QEMU's GTK window after the flush has arrived. For the lowest latency with this driver, use SDL.
+
+This session's GTK totals were close to the main run's apart from the repaint (35.5 against 25.8). The slower GTK runs [above](#with-the-apic-in-hyper-v-kernel-irqchipon) were in the same afternoon that the host's screen locked at least once. A locked screen cannot be read, so every trial comes back unseen; `latency.ps1` now refuses to start then.
+
+Raw results: `vm\bench\gap-gtk\`, `vm\bench\gap-sdl\` and `vm\bench\gap-gl-gtk\` (each with QEMU's trace).
 
 ### Throughput (frames per second in the guest; operations per second in brackets where a frame is several calls)
 
@@ -344,7 +375,7 @@ Everything below is in the repository except the guest disk, the XP ISO and the 
 
    About 3½ minutes per combination. QEMU's window is made topmost at (40, 40). The desktop must stay unlocked and visible for the whole run, because the probe reads the screen. Output: `vm\bench\latency-<time>\summary.md`, plus one CSV of raw events per run.
 4. **Throughput:** `.\scripts\bench.ps1` (headless, about 5 minutes per device).
-5. **Other QEMU settings:** both scripts take `-QemuArgs`, which is added to every boot. For example, `-QemuArgs '-machine kernel-irqchip=on'` puts the APIC in Hyper-V.
+5. **Other QEMU settings:** both scripts take `-QemuArgs`, which is added to every boot. For example, `-QemuArgs '-machine kernel-irqchip=on'` puts the APIC in Hyper-V. `latency.ps1 -GtkOptions gl=on` adds options to `-display gtk`. With `-QemuArgs '-msg timestamp=on -trace virtio_gpu_cmd_res_flush'` QEMU's trace (`vm\test\trace.log`) can be lined up with the probe's CSV through its `# clock` line.
 
 On a real machine, check before trusting small differences:
 
@@ -356,7 +387,7 @@ On a real machine, check before trusting small differences:
 
 1. ~~Find where this driver's per-call GDI cost goes in the latency run.~~ Done: it was the flush round trips, each stalling the guest while QEMU presents (see [above](#the-flush-hold-off-and-the-repaint)). The rest of the gap was the IOCTL per call, now skipped while a batch is pending (see [the shared slots](#the-per-call-ioctl-and-the-shared-slots)). The IOCTL's 190 µs is now [explained](#where-the-ioctls-time-goes): the IRP's completion APC, five exits to QEMU's APIC. Still open: how much of each batch's 1.25 ms is SDL's present and how much the round trip itself, and the repaint on the VMware host (about 5 ms a call there, not measured since).
 2. ~~Run the full three-device latency comparison again with the current driver.~~ Done ([above](#latency-milliseconds-median--90th-percentile-40-trials-each)). ~~Still open from it: a keystroke takes 3.9 ms in the guest under SDL and 1.5 under GTK, against 0.2–0.3 for QXL and std VGA, for one `TextOut` and its two flushes.~~ That was the exits to QEMU's APIC: 0.3 ms with `kernel-irqchip=on` ([details](#with-the-apic-in-hyper-v-kernel-irqchipon)).
-3. Find what QEMU's GTK window adds for virtio-gpu: 7–11 ms on every single change against SDL. std VGA and QXL show no such gap.
+3. ~~Find what QEMU's GTK window adds for virtio-gpu: 7–11 ms on every single change against SDL. std VGA and QXL show no such gap.~~ Done: GTK paints a change about one refresh later than SDL, after the flush has reached QEMU's GTK code ([details](#gtk-against-sdl)).
 4. Confirm the uncached-video-memory explanation for std VGA and QXL from inside the guest (time the same copy into video memory mapped cached and uncached), or measure them under KVM.
 5. For a finer view than screen reads give, timestamp in QEMU's own display code (its `-trace` events for the UI) instead of reading the screen.
 6. Decide whether to recommend `-machine kernel-irqchip=on` for this driver in the README. First test it further: hibernation and resume, a long session, `-M q35,pic=off` (which QEMU's documentation suggests), and what the "interrupt vector 0" warning drops.
