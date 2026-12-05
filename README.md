@@ -28,12 +28,13 @@ Not supported: 3D, 8bpp and 16bpp modes, more than one monitor, XP x64.
 | `tools\gfxbench\` | `gfxbench.exe` | Display benchmark any XP display driver can run: throughput, and `gfxbench latency` for time to the QEMU window. Used by `scripts\bench.ps1` and `scripts\latency.ps1`; see [BENCHMARKS.md](BENCHMARKS.md) |
 | `tools\ddtest\` | `ddtest.exe` | DirectDraw test: draws a striped block through a locked primary surface; `ddtest burst` hammers lock and unlock; `ddtest paths` draws GDI lines and shapes to check their dirty rectangles; `ddtest bench` times three workloads with the flush hold-off off and on; `ddtest frames` times DirectDraw blits and video playback and checks the blits' pixels (`ddtest frames app` makes the application convert the video even when the driver offers YUY2 surfaces); `ddtest yuv` checks the driver's YUY2, UYVY and YV12 conversion pixel by pixel and times it; `ddtest simd [repeat]` checks the driver's SSE2 key and conversion routines against its scalar ones and times both in one boot (pass a repeat of 10 or more under hardware virtualization, where the default counts finish too quickly to time); `ddtest overlay` shows YUY2, UYVY and YV12 overlays, checks the composited screen pixel by pixel after each change, and times frames through an overlay (use 1920×1080); `ddtest source` shows a video-memory surface by moving the transfer source (checked display driver only) |
 | `inc\` | | Private IOCTLs shared by the drivers and the helper |
-| `scripts\` | | Guest management and test helpers |
+| `scripts\` | | Guest management and test helpers: PowerShell for a Windows host, and Python ports of the test library and benchmark scripts for a Linux host |
 
 ## Requirements
 
 - **Windows Driver Kit 7.1.0** (7600.16385.1), the last kit that targets XP. `build.cmd` and `scripts\vm.ps1` look for it at `D:\WinDDK\7600.16385.1`, then `C:\WinDDK\7600.16385.1`; set `WDKROOT` if yours is elsewhere.
 - **QEMU for Windows.** Developed against 11.1.0 at `C:\Program Files\qemu`.
+- **Or a Linux host with KVM** for running the guest, the tests and the benchmarks (`scripts/*.py`; see [BENCHMARKS.md](BENCHMARKS.md#on-a-linux-host)). Building still needs Windows.
 - **Hardware virtualization**, which the scripts use by default: VT-x or AMD-V on in the firmware, and the Windows Hypervisor Platform feature turned on. They run `qemu-system-x86_64`, the only Windows build of QEMU with WHPX, on the same 32-bit guest disk. Pass `-Accel tcg` to `vm.ps1` or `Start-TestVm` for pure emulation where WHPX is missing.
 - **A Windows XP SP3 32-bit install ISO** and licence.
 - The repository path must not contain spaces; the WDK's `build` tool does not cope with them.
@@ -119,6 +120,8 @@ Get-DriverLog -Brief | Select-Object -Last 5
 ```
 
 To read `ddtest`'s log (`C:\ddtest.log` in the guest) on the host, start the guest with `-SerialFile "$PWD\vm\test\serial.bin"` and run, for example, `Invoke-GuestRun 'cmd /c e:\ddtest.exe simd 20 & type c:\ddtest.log > com1'`. Each `ddtest` mode waits a minute before it exits, so the log arrives about a minute after the test ends.
+
+On a Linux host, `scripts/testlib.py` does the same with QEMU and KVM, from Python or as a command (`python3 scripts/testlib.py start`, `run`, `key`, `text`, `screenshot`, `log`, `stop`, `update-driver`). It has no window resize: GNOME on Wayland does not let one program resize another's window.
 
 `Update-Driver` expects a guest that already has the driver; use `Install-Driver` for one still on stock VGA. The comment at the top of the script lists the helpers and their limits. The main one: screenshots do not include the hardware cursor, so cursor tests rely on `Get-CursorTrace`.
 

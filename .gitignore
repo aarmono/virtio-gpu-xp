@@ -8,3 +8,6 @@ build*.wrn
 vm/
 *.iso
 *.qcow2
+
+# Python
+__pycache__/

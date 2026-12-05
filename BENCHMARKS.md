@@ -385,6 +385,34 @@ On a real machine, check before trusting small differences:
 - **Display scaling at 100%.** At other settings the window no longer shows the guest pixel for pixel, and the probe cannot read the marker.
 - **The host compositor adds up to one refresh period**, the same for every device. A higher-refresh monitor shrinks it.
 
+### On a Linux host
+
+`scripts/bench.py`, `latency.py`, `stress.py` and `bench-setup.py` are the same scripts for QEMU with KVM on Linux, with `scripts/testlib.py` in place of `testlib.ps1` (also a command for driving the guest by hand: `python3 scripts/testlib.py start|run|key|text|screenshot|log|stop`). They were ported on an Ubuntu 24.04 host (GNOME 46 on Wayland, QEMU 8.2.2) and need:
+
+- Python 3.8 or later. PyGObject and GStreamer's `pipewiresrc` are needed only for `--capture screencast`, and PyGObject is used to keep GNOME from locking the screen during a latency run.
+- QEMU with its SDL and GTK windows (`qemu-system-x86` and `qemu-system-gui` on Ubuntu), and read-write access to `/dev/kvm` (otherwise the scripts fall back to TCG).
+- The guest's programs, which still build only on Windows. Pass the folder with the free build's files as `--bin` (or set `VIOGPU_BIN`). An unpacked `viogpu-xp-fre` artifact from GitHub Actions works: `gfxbench.exe` and `ddtest.exe` are in its `debug/` folder. Without `--bin` and without build output in the tree, the scripts use what is already on the stick (`vm/test/share`) and say how old it is.
+- The guest disks from the Windows host, copied in binary mode. A copy that turns CRLF into LF ruins a qcow2 image and every `.exe`, `.sys` and `.dll`; `qemu-img check` then reports thousands of corruptions and the guest finds no boot disk.
+
+```
+python3 scripts/bench.py                                      # throughput, headless
+python3 scripts/latency.py                                    # all three devices, SDL and GTK
+python3 scripts/latency.py --vga virtio --ui sdl --shared 0,1
+python3 scripts/stress.py
+python3 scripts/bench-setup.py --qxl-dir vm/drivers/qxl-xp/x/xp/x86 --bin <free build>
+```
+
+The options are the PowerShell scripts' (`--vga virtio,qxl`, `--hold-off 1,8`, `--burst-max`, `--shared`, `--trials`, `--qemu-args`, `--gtk-options`, and so on). Output goes to the same folders in the same formats, so summaries compare directly. Each summary has one more line, naming the host, the accelerator and how the window was read.
+
+What differs from the Windows runs:
+
+- **KVM instead of WHPX.** KVM handles the guest's APIC in the kernel, which is what `-machine kernel-irqchip=on` did for WHPX. The IOCTL's exits to QEMU's APIC (see [Where the IOCTL's time goes](#where-the-ioctls-time-goes)) should not happen here.
+- **How the window is read** (`latency.py --capture`). Windows has one way to read what is on screen. GNOME on Wayland has none that keeps up, so there are three:
+  - `window`, the default under Wayland, reads QEMU's own window through X11, about 1,500 times a second. QEMU then runs on Xwayland (the script sets `SDL_VIDEODRIVER=x11` and `GDK_BACKEND=x11`; SDL uses X11 by default anyway). It sees a change as soon as QEMU hands it to the X server, so it leaves out the compositor, which the Windows numbers include. On a GTK window on this host, a screencast of the same window saw each change 14 ms later (median, 13–16 ms at p90), one refresh. Compare its numbers with each other, not with the Windows tables. The window can be covered while it runs.
+  - `screen`, the default in an X11 session (such as "Ubuntu on Xorg"), reads the screen through X11 as the Windows probe did. It includes the compositor. Leave the screen alone while it runs: the window is asked to stay on top.
+  - `screencast` records the monitor through Mutter's ScreenCast API. It shows what GNOME shows, with QEMU on its own default backends (GTK on native Wayland). GNOME 46 caps the stream at the refresh rate and then drops about every other frame, so frames arrive about 30 times a second. A change can show up a refresh or more late, the animation's shown fps cannot pass about 30, and outliers of 50 ms or more occur.
+- **Display scaling must be 100%**, as on Windows, and `--capture screencast` needs QEMU's window on the monitor it records (the primary, or `--monitor HDMI-1`).
+
 ### Next steps
 
 1. ~~Find where this driver's per-call GDI cost goes in the latency run.~~ Done: it was the flush round trips, each stalling the guest while QEMU presents (see [above](#the-flush-hold-off-and-the-repaint)). The rest of the gap was the IOCTL per call, now skipped while a batch is pending (see [the shared slots](#the-per-call-ioctl-and-the-shared-slots)). The IOCTL's 190 µs is now [explained](#where-the-ioctls-time-goes): the IRP's completion APC, five exits to QEMU's APIC. Still open: how much of each batch's 1.25 ms is SDL's present and how much the round trip itself, and the repaint on the VMware host (about 5 ms a call there, not measured since).

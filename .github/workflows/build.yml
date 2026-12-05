@@ -54,7 +54,8 @@ jobs:
             @("display\$obj\viogpud.dll",        $pkg),
             @("miniport\$obj\viogpu.pdb",        $dbg),
             @("display\$obj\viogpud.pdb",        $dbg),
-            @("tools\ddtest\$obj\ddtest.exe",    $dbg)
+            @("tools\ddtest\$obj\ddtest.exe",    $dbg),
+            @("tools\gfxbench\$obj\gfxbench.exe", $dbg)
           )
           # Check every output is there rather than rely only on build.exe's
           # exit code.
