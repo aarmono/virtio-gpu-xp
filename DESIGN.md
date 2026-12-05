@@ -56,7 +56,7 @@ The display driver talks to the miniport only through `EngDeviceIoControl`.
 | 3 | ISR status | INTx cause; reading clears it |
 | 4 | Device config | `events_read`, `events_clear`, `num_scanouts`, `num_capsets` |
 
-- **Interrupts:** INTx only (XP has no MSI-X). The line may be shared: `HwInterrupt` reads ISR status, returns `FALSE` if it is zero or has any bit set beyond the two defined ones, otherwise queues a DPC. The second test matters after standby: until the PCI driver restores the card's memory decoding the read returns `0xFF`, and treating that as a status claimed interrupts belonging to other devices on the line and crashed the guest. Bit 0 means a queue has used buffers; bit 1 means a config change.
+- **Interrupts:** INTx only (XP has no MSI-X). The line may be shared: `HwInterrupt` reads ISR status, returns `FALSE` if it is zero or has any bit set beyond the two defined ones, otherwise queues a DPC (once `HwInitialize` has run; see 5.1, step 10). The second test matters after standby: until the PCI driver restores the card's memory decoding the read returns `0xFF`, and treating that as a status claimed interrupts belonging to other devices on the line and crashed the guest. Bit 0 means a queue has used buffers; bit 1 means a config change.
 - **Virtqueues:** split rings only. Queue 0 is `controlq`, queue 1 is `cursorq`.
 - **Features to accept:** `VIRTIO_F_VERSION_1` (bit 32) and `VIRTIO_GPU_F_EDID` (bit 1). Do not accept `VIRTIO_GPU_F_VIRGL`, indirect descriptors or event-index; none are needed and each adds code.
 - **Transport code:** written directly against videoprt (`VideoPortGetBusData`, `VideoPortGetAccessRanges`, `VideoPortGetDeviceBase`); the `VirtIO` library from `kvm-guest-drivers-windows` is not used. The one import outside videoprt is `MmGetPhysicalAddress` from `ntoskrnl.exe`, since videoprt has no call that returns a physical address for RAM.
@@ -118,6 +118,7 @@ All of this runs in `HwFindAdapter`: videoprt can ask for the monitor child and 
 7. `GET_DISPLAY_INFO`; if EDID was negotiated, `GET_EDID` for scanout 0.
 8. Build the mode list: the host's preferred size first, then a fixed table of common sizes, all 32bpp.
 9. Allocate the framebuffer once, sized for the largest mode offered (section 7). In the implementation this happens before step 2, together with the ring and command buffers.
+10. Read ISR status, to lower INTx. Step 7's commands are polled, but each completion still raised the line, and videoprt connects the interrupt as soon as `HwFindAdapter` returns. With the line raised, XP under KVM's in-kernel IOAPIC stopped with `0xD1` (address 0, IRQL 2, execute) during boot, most likely because the ISR queued a DPC before videoprt was ready for one. It never did on WHPX, nor with `kernel-irqchip=split`, where the IOAPIC is in QEMU and the raised line went undelivered until later. As a second guard, `HwInterrupt` queues its DPC only once `HwInitialize` has run; before that it just clears the interrupt.
 
 ### 5.2 Mode set (`IOCTL_VIDEO_SET_CURRENT_MODE`)
 
@@ -222,7 +223,7 @@ Deferring the work to the poll keeps `GET_DISPLAY_INFO` out of the DPC, at the c
 
 ### 6.1 Callbacks
 
-`HwFindAdapter`, `HwInitialize` (does nothing; see 5.1), `HwStartIO`, `HwInterrupt`, `HwResetHw`, `HwSetPowerState`, `HwGetPowerState`, `HwGetVideoChildDescriptor` (one monitor child at index 1, returning the EDID from `GET_EDID` when available).
+`HwFindAdapter`, `HwInitialize` (only allows `HwInterrupt` to queue its DPC; see 5.1), `HwStartIO`, `HwInterrupt`, `HwResetHw`, `HwSetPowerState`, `HwGetPowerState`, `HwGetVideoChildDescriptor` (one monitor child at index 1, returning the EDID from `GET_EDID` when available).
 
 ### 6.2 Standard IOCTLs
 

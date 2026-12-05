@@ -278,6 +278,7 @@ typedef struct _VIOGPU_DEVICE_EXTENSION {
     PUCHAR FlushBuf;
     ULONGLONG FlushBufPa;
     PSPIN_LOCK Lock;            /* guards the queues, buffers and flush state */
+    BOOLEAN Initialized;        /* HwInitialize has run, so the ISR may queue the DPC */
 
     /* DESIGN.md section 8. All guarded by Lock. */
     BOOLEAN SyncDone;           /* the synchronous command has completed */
@@ -2471,6 +2472,18 @@ ViogpuFindAdapter(
     VideoPortSetRegistryParameters(ext, L"HardwareInformation.MemorySize",
                                    &memorySize, sizeof(memorySize));
 
+    /*
+     * The commands above were polled, but each completion still set the ISR
+     * status and raised INTx, and nothing has read it since. videoprt
+     * connects the interrupt when this returns; with the line still raised,
+     * KVM's in-kernel IOAPIC delivers it at once, before videoprt is ready
+     * for VideoPortQueueDpc, and XP stops with 0xD1 at address 0. Reading
+     * the status lowers the line.
+     */
+    if (VideoPortReadRegisterUchar(ext->IsrCfg) & VIRTIO_ISR_CONFIG) {
+        ext->DisplayEventPending = TRUE;
+    }
+
     return NO_ERROR;
 }
 
@@ -2479,8 +2492,10 @@ ViogpuInitialize(
     PVOID HwDeviceExtension
     )
 {
-    /* The device was brought up in HwFindAdapter. */
-    UNREFERENCED_PARAMETER(HwDeviceExtension);
+    PVIOGPU_DEVICE_EXTENSION ext = HwDeviceExtension;
+
+    /* The device was brought up in HwFindAdapter. videoprt is ready for DPCs by now. */
+    ext->Initialized = TRUE;
     return TRUE;
 }
 
@@ -2516,7 +2531,12 @@ ViogpuInterrupt(
         /* Picked up by the next IOCTL_VIOGPU_GET_PREFERRED_MODE. */
         ext->DisplayEventPending = TRUE;
     }
-    if ((isr & VIRTIO_ISR_QUEUE) && ext->Lock != NULL) {
+    /*
+     * Before HwInitialize every command is polled, and videoprt may not be
+     * ready to queue a DPC (see the end of ViogpuFindAdapter): the read
+     * above has cleared the interrupt, which is all it needs.
+     */
+    if ((isr & VIRTIO_ISR_QUEUE) && ext->Initialized) {
         VideoPortQueueDpc(ext, ViogpuDpc, NULL);
     }
     return TRUE;
