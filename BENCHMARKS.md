@@ -43,13 +43,15 @@ All runs, on both hosts: QEMU 11.1.0, `qemu-system-x86_64` with WHPX, `-cpu qemu
 
 | Trial | What it draws |
 |---|---|
-| key | one character (one `TextOut`) |
+| key | one character (one `TextOut`; from the Linux port on, drawn in memory beside the marker and put on screen with one `BitBlt`, see below) |
 | repaint | 40 strings, 20 fills and 50 lines: about 110 GDI calls, like a dialog repainting |
 | scroll | an 800×600 area moved up one line, then one new line of text |
 | full | the whole screen from an application buffer (`SetDIBitsToDevice`) |
 | anim | a 320×240 animation paced at 60 frames a second, 200 frames |
 
 Before each trial the guest writes `S id n` to COM1. QEMU passes that over a TCP serial port to [scripts/latency.cs](scripts/latency.cs) on the host, which timestamps it on arrival. A second thread of that program copies the marker's pixels out of the QEMU window on screen in a tight loop and timestamps the first time it sees marker `n`. The difference is the latency. It includes the guest's drawing, the driver, QEMU, the SDL or GTK window, and the host compositor. The guest also reports how long it spent drawing each trial (the "guest" column).
+
+**The marker shares the change's GDI call where the change is one call** (key, full and anim; gfxbench since the Linux port). Before, every trial drew its marker as a call of its own after the change. This driver sends the first update after idle at once and holds anything drawn right after it until the hold-off ends (DESIGN.md section 8), so the change and the marker reached QEMU as two batches about 1.4 ms apart, and the host timed the marker. That added the hold-off to this driver's figures, and in a window that presents each batch as its own frame (GTK, or SDL through Xwayland) the marker appeared a frame after the change. QXL and std VGA were unaffected: QEMU picks up their whole screen on its refresh. Repaint and scroll are several calls anyway, and their marker still follows the last one, which is when the change is complete. The Windows tables above were taken before this change.
 
 GTK zooms virtio-gpu's screen to fit its window by default (QEMU does that for devices that take the host's size hints), so the GTK runs use `zoom-to-fit=off` to show every device 1:1.
 

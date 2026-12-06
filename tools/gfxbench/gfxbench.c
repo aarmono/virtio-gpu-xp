@@ -155,6 +155,8 @@ typedef struct _BENCH {
     BITMAPINFO info;
     int textRows;
     int id;                 /* the workload running, for markers drawn by the frame */
+    int fullTop;            /* FullFrame: first screen row it draws; 0 when its marker is in the frame */
+    BOOL blitMarked;        /* BlitFrame: blit to the marker's place with the marker in the frame */
 
     /* DirectDraw; dd is NULL when it is not available. */
     LPDIRECTDRAW7 dd;
@@ -173,8 +175,10 @@ Random(
 }
 
 static void
-DrawMarker(
-    BENCH *b,
+DrawMarkerOn(
+    HDC dc,
+    int x,
+    int y,
     int workload,
     DWORD counter
     )
@@ -190,8 +194,18 @@ DrawMarker(
     info.bmiHeader.biCompression = BI_RGB;
 
     FillMarker(g_markerPixels, MARKER_W, MarkerBits(workload, counter));
-    SetDIBitsToDevice(b->dc, MARKER_X, MARKER_Y, MARKER_W, MARKER_H, 0, 0, 0, MARKER_H,
+    SetDIBitsToDevice(dc, x, y, MARKER_W, MARKER_H, 0, 0, 0, MARKER_H,
                       g_markerPixels, &info, DIB_RGB_COLORS);
+}
+
+static void
+DrawMarker(
+    BENCH *b,
+    int workload,
+    DWORD counter
+    )
+{
+    DrawMarkerOn(b->dc, MARKER_X, MARKER_Y, workload, counter);
 }
 
 static void
@@ -363,6 +377,7 @@ BlitSetup(
         return FALSE;
     }
     b->oldBitmap = SelectObject(b->mem, b->bitmap);
+    b->blitMarked = FALSE;
     return TRUE;
 }
 
@@ -380,6 +395,11 @@ BlitFrame(
     bar.right = bar.left + 20;
     bar.bottom = BLIT_H;
     FillRect(b->mem, &bar, (HBRUSH)GetStockObject(GRAY_BRUSH));
+    if (b->blitMarked) {
+        /* The frame's top-left corner is the marker, so one blit carries both. */
+        DrawMarkerOn(b->mem, 0, 0, b->id, frame);
+        return BitBlt(b->dc, MARKER_X, MARKER_Y, BLIT_W, BLIT_H, b->mem, 0, 0, SRCCOPY);
+    }
     return BitBlt(b->dc, 64, CONTENT_TOP + 32, BLIT_W, BLIT_H, b->mem, 0, 0, SRCCOPY);
 }
 
@@ -401,25 +421,30 @@ MemCleanup(
     b->bitmap = NULL;
     b->oldBitmap = NULL;
     b->bits = NULL;
+    b->blitMarked = FALSE;
 }
 
 /* The whole screen from an application's buffer each frame: video or a game through GDI. */
 static BOOL
-FullSetup(
-    BENCH *b
+FullSetupFrom(
+    BENCH *b,
+    int top
     )
 {
-    int h = b->height - CONTENT_TOP;
+    int h = b->height - top;
     int x;
     int y;
 
+    b->fullTop = top;
     b->bits = (DWORD *)malloc((size_t)b->width * h * 4);
     if (b->bits == NULL) {
         return FALSE;
     }
     for (y = 0; y < h; y++) {
+        int content = y + top - CONTENT_TOP;     /* row below the marker band; negative inside it */
+
         for (x = 0; x < b->width; x++) {
-            b->bits[y * b->width + x] = RGB(x & 255, y & 255, (x ^ y) & 255);
+            b->bits[y * b->width + x] = content < 0 ? 0 : RGB(x & 255, content & 255, (x ^ content) & 255);
         }
     }
     ZeroMemory(&b->info, sizeof(b->info));
@@ -433,26 +458,47 @@ FullSetup(
 }
 
 static BOOL
+FullSetup(
+    BENCH *b
+    )
+{
+    return FullSetupFrom(b, CONTENT_TOP);
+}
+
+/* The whole screen, marker band included, for the latency trial that carries its own marker. */
+static BOOL
+FullMarkedSetup(
+    BENCH *b
+    )
+{
+    return FullSetupFrom(b, 0);
+}
+
+static BOOL
 FullFrame(
     BENCH *b,
     DWORD frame
     )
 {
-    int h = b->height - CONTENT_TOP;
+    int h = b->height - b->fullTop;
     int band = (int)((frame * 8) % (DWORD)(b->width - 32));
     DWORD colour = (frame & 1) ? 0x00FF8000 : 0x000080FF;
     int x;
     int y;
 
     /* Change a band so every frame differs from the last. */
-    for (y = 0; y < h; y++) {
+    for (y = CONTENT_TOP - b->fullTop; y < h; y++) {
         DWORD *row = b->bits + y * b->width + band;
 
         for (x = 0; x < 32; x++) {
             row[x] = colour;
         }
     }
-    return SetDIBitsToDevice(b->dc, 0, CONTENT_TOP, b->width, h, 0, 0, 0, h,
+    if (b->fullTop == 0) {
+        /* The marker is part of the frame, so one call carries both. */
+        FillMarker(b->bits + MARKER_Y * b->width + MARKER_X, b->width, MarkerBits(b->id, frame));
+    }
+    return SetDIBitsToDevice(b->dc, 0, b->fullTop, b->width, h, 0, 0, 0, h,
                              b->bits, &b->info, DIB_RGB_COLORS) != 0;
 }
 
@@ -770,6 +816,15 @@ RunWorkload(
  * 320x240 animation paced at 60 frames a second, as a window drag or a video
  * would, to see how many frames reach the window and how evenly.
  *
+ * The trials whose change is one GDI call (key, full, anim) draw the marker
+ * in that same call. As a call of its own after the change, the marker went
+ * to this driver's host in a later batch than the change (DESIGN.md section
+ * 8 sends the first update after idle at once and holds the next until the
+ * hold-off ends), so the host timed the marker rather than the change, and a
+ * window that presents each batch as a frame (GTK, or SDL through Xwayland)
+ * showed it a frame late. Repaint and scroll are several calls anyway; their
+ * marker follows the last one, which is when the change is complete.
+ *
  * On this driver each trial type also ends with
  *     FLUSH id=N trial=NAME trials=T requests=R submits=S rects=X timer=F
  * the miniport's flush counters over its trials (DESIGN.md section 8): how
@@ -784,18 +839,92 @@ typedef struct _LATENCY {
     BOOL (*action)(BENCH *b, DWORD n);
     void (*cleanup)(BENCH *b);
     BOOL paced;
+    BOOL ownMarker;             /* the action draws marker n in its own GDI call */
 } LATENCY;
 
-/* One character typed. */
+/*
+ * The key trial's strip: the marker, then the typed character beside it, drawn
+ * in memory and put on the screen with one blit. The marker keeps its place,
+ * centred in the strip's 16 rows.
+ */
+#define KEY_GAP         8
+#define KEY_CHAR_W      16
+#define KEY_W           (MARKER_W + KEY_GAP + KEY_CHAR_W)
+#define KEY_H           16
+#define KEY_Y           (MARKER_Y - (KEY_H - MARKER_H) / 2)
+
+static BOOL
+KeySetup(
+    BENCH *b
+    )
+{
+    BITMAPINFO info;
+    void *bits = NULL;
+
+    ZeroMemory(&info, sizeof(info));
+    info.bmiHeader.biSize = sizeof(info.bmiHeader);
+    info.bmiHeader.biWidth = KEY_W;
+    info.bmiHeader.biHeight = -KEY_H;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+
+    b->mem = CreateCompatibleDC(b->dc);
+    b->bitmap = CreateDIBSection(b->dc, &info, DIB_RGB_COLORS, &bits, NULL, 0);
+    if (b->mem == NULL || b->bitmap == NULL) {
+        return FALSE;
+    }
+    b->oldBitmap = SelectObject(b->mem, b->bitmap);
+    b->bits = (DWORD *)bits;
+    ZeroMemory(b->bits, KEY_W * KEY_H * 4);
+    SetBkMode(b->mem, OPAQUE);
+    SetBkColor(b->mem, RGB(0, 0, 0));
+    SetTextColor(b->mem, RGB(255, 255, 255));
+    return TRUE;
+}
+
+/* One character typed, with its marker in the same blit. */
 static BOOL
 KeyAction(
     BENCH *b,
     DWORD n
     )
 {
-    SetTextColor(b->dc, RGB(255, 255, 255));
-    return TextOutA(b->dc, 40 + (int)(n % 60) * 10, CONTENT_TOP + 40 + (int)((n / 60) % 20) * 16,
-                    (n & 1) ? "x" : "o", 1);
+    /* GDI has finished with the strip: the last trial ended with GdiFlush. */
+    FillMarker(b->bits + (MARKER_Y - KEY_Y) * KEY_W, KEY_W, MarkerBits(b->id, n));
+    PatBlt(b->mem, MARKER_W + KEY_GAP, 0, KEY_CHAR_W, KEY_H, BLACKNESS);
+    TextOutA(b->mem, MARKER_W + KEY_GAP, 0, (n & 1) ? "x" : "o", 1);
+    return BitBlt(b->dc, MARKER_X, KEY_Y, KEY_W, KEY_H, b->mem, 0, 0, SRCCOPY);
+}
+
+/* The animation, placed so its top-left corner is the marker. */
+static BOOL
+AnimSetup(
+    BENCH *b
+    )
+{
+    if (!BlitSetup(b)) {
+        return FALSE;
+    }
+    b->blitMarked = TRUE;
+    return TRUE;
+}
+
+static void
+AnimCleanup(
+    BENCH *b
+    )
+{
+    RECT band;
+
+    MemCleanup(b);
+    /* The last frame reached into the marker band; leave only the band's black. */
+    band.left = 0;
+    band.top = 0;
+    band.right = b->width;
+    band.bottom = CONTENT_TOP;
+    FillRect(b->dc, &band, (HBRUSH)GetStockObject(BLACK_BRUSH));
+    GdiFlush();
 }
 
 /* A dialog repainting itself: 40 strings, 20 fills and 50 lines, about 110 calls. */
@@ -809,11 +938,11 @@ RepaintAction(
 }
 
 static const LATENCY g_latency[] = {
-    { "key",     TextSetup,   KeyAction,     NULL,        FALSE },
-    { "repaint", TextSetup,   RepaintAction, NULL,        FALSE },
-    { "scroll",  ScrollSetup, ScrollFrame,   NULL,        FALSE },
-    { "full",    FullSetup,   FullFrame,     FullCleanup, FALSE },
-    { "anim",    BlitSetup,   BlitFrame,     MemCleanup,  TRUE  },
+    { "key",     KeySetup,        KeyAction,     MemCleanup,  FALSE, TRUE  },
+    { "repaint", TextSetup,       RepaintAction, NULL,        FALSE, FALSE },
+    { "scroll",  ScrollSetup,     ScrollFrame,   NULL,        FALSE, FALSE },
+    { "full",    FullMarkedSetup, FullFrame,     FullCleanup, FALSE, TRUE  },
+    { "anim",    AnimSetup,       BlitFrame,     AnimCleanup, TRUE,  TRUE  },
 };
 
 #define LATENCY_COUNT (sizeof(g_latency) / sizeof(g_latency[0]))
@@ -917,7 +1046,9 @@ RunLatency(
         SerialMark('S', id, n, 0);
         QueryPerformanceCounter(&t0);
         l->action(b, n);
-        DrawMarker(b, id, n);
+        if (!l->ownMarker) {
+            DrawMarker(b, id, n);
+        }
         GdiFlush();
         QueryPerformanceCounter(&t1);
         SerialMark('E', id, n, (DWORD)((t1.QuadPart - t0.QuadPart) * 1000000 / frequency.QuadPart));
