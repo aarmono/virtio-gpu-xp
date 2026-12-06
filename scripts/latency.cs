@@ -147,6 +147,9 @@ public static class LatencyProbe
     static Stopwatch clock;
     static volatile bool done;
     static volatile bool started;
+    // Where the marker is, relative to where it was found: gfxbench's "SPOT dx dy"
+    // before each trial type (full and anim put theirs in the screen's corner).
+    static volatile int spotX, spotY;
 
     static void Write(string line)
     {
@@ -181,6 +184,14 @@ public static class LatencyProbe
                         line.Length = 0;
                         Write(string.Format("L,{0:F2},{1}", t, text));
                         if (text.StartsWith("GFXBENCH")) started = true;
+                        if (text.StartsWith("SPOT ")) {
+                            string[] parts = text.Split(' ');
+                            int dx, dy;
+                            if (parts.Length >= 3 && int.TryParse(parts[1], out dx) && int.TryParse(parts[2], out dy)) {
+                                spotX = dx;
+                                spotY = dy;
+                            }
+                        }
                         if (text == "DONE") done = true;
                     } else {
                         line.Append(c);
@@ -247,7 +258,7 @@ public static class LatencyProbe
             IntPtr screen = GetDC(IntPtr.Zero);
             using (Grab g = new Grab(MarkerW, MarkerH)) {
                 while (!done && clock.Elapsed.TotalSeconds < timeoutSeconds) {
-                    g.From(screen, mx, my);
+                    g.From(screen, mx + spotX, my + spotY);
                     double t = clock.ElapsedTicks * 1000.0 / Stopwatch.Frequency;
                     captures++;
                     long bits = Decode(g, 0, 0);

@@ -155,8 +155,7 @@ typedef struct _BENCH {
     BITMAPINFO info;
     int textRows;
     int id;                 /* the workload running, for markers drawn by the frame */
-    int fullTop;            /* FullFrame: first screen row it draws; 0 when its marker is in the frame */
-    BOOL blitMarked;        /* BlitFrame: blit to the marker's place with the marker in the frame */
+    BOOL cornerMarker;      /* FullFrame, BlitFrame: put the marker in the call, at the screen's bottom-right */
 
     /* DirectDraw; dd is NULL when it is not available. */
     LPDIRECTDRAW7 dd;
@@ -377,7 +376,6 @@ BlitSetup(
         return FALSE;
     }
     b->oldBitmap = SelectObject(b->mem, b->bitmap);
-    b->blitMarked = FALSE;
     return TRUE;
 }
 
@@ -395,10 +393,10 @@ BlitFrame(
     bar.right = bar.left + 20;
     bar.bottom = BLIT_H;
     FillRect(b->mem, &bar, (HBRUSH)GetStockObject(GRAY_BRUSH));
-    if (b->blitMarked) {
-        /* The frame's top-left corner is the marker, so one blit carries both. */
-        DrawMarkerOn(b->mem, 0, 0, b->id, frame);
-        return BitBlt(b->dc, MARKER_X, MARKER_Y, BLIT_W, BLIT_H, b->mem, 0, 0, SRCCOPY);
+    if (b->cornerMarker) {
+        /* The frame's bottom-right corner is the marker, so one blit carries both. */
+        DrawMarkerOn(b->mem, BLIT_W - MARKER_W, BLIT_H - MARKER_H, b->id, frame);
+        return BitBlt(b->dc, b->width - BLIT_W, b->height - BLIT_H, BLIT_W, BLIT_H, b->mem, 0, 0, SRCCOPY);
     }
     return BitBlt(b->dc, 64, CONTENT_TOP + 32, BLIT_W, BLIT_H, b->mem, 0, 0, SRCCOPY);
 }
@@ -421,30 +419,26 @@ MemCleanup(
     b->bitmap = NULL;
     b->oldBitmap = NULL;
     b->bits = NULL;
-    b->blitMarked = FALSE;
+    b->cornerMarker = FALSE;
 }
 
 /* The whole screen from an application's buffer each frame: video or a game through GDI. */
 static BOOL
-FullSetupFrom(
-    BENCH *b,
-    int top
+FullSetup(
+    BENCH *b
     )
 {
-    int h = b->height - top;
+    int h = b->height - CONTENT_TOP;
     int x;
     int y;
 
-    b->fullTop = top;
     b->bits = (DWORD *)malloc((size_t)b->width * h * 4);
     if (b->bits == NULL) {
         return FALSE;
     }
     for (y = 0; y < h; y++) {
-        int content = y + top - CONTENT_TOP;     /* row below the marker band; negative inside it */
-
         for (x = 0; x < b->width; x++) {
-            b->bits[y * b->width + x] = content < 0 ? 0 : RGB(x & 255, content & 255, (x ^ content) & 255);
+            b->bits[y * b->width + x] = RGB(x & 255, y & 255, (x ^ y) & 255);
         }
     }
     ZeroMemory(&b->info, sizeof(b->info));
@@ -458,47 +452,31 @@ FullSetupFrom(
 }
 
 static BOOL
-FullSetup(
-    BENCH *b
-    )
-{
-    return FullSetupFrom(b, CONTENT_TOP);
-}
-
-/* The whole screen, marker band included, for the latency trial that carries its own marker. */
-static BOOL
-FullMarkedSetup(
-    BENCH *b
-    )
-{
-    return FullSetupFrom(b, 0);
-}
-
-static BOOL
 FullFrame(
     BENCH *b,
     DWORD frame
     )
 {
-    int h = b->height - b->fullTop;
+    int h = b->height - CONTENT_TOP;
     int band = (int)((frame * 8) % (DWORD)(b->width - 32));
     DWORD colour = (frame & 1) ? 0x00FF8000 : 0x000080FF;
     int x;
     int y;
 
     /* Change a band so every frame differs from the last. */
-    for (y = CONTENT_TOP - b->fullTop; y < h; y++) {
+    for (y = 0; y < h; y++) {
         DWORD *row = b->bits + y * b->width + band;
 
         for (x = 0; x < 32; x++) {
             row[x] = colour;
         }
     }
-    if (b->fullTop == 0) {
-        /* The marker is part of the frame, so one call carries both. */
-        FillMarker(b->bits + MARKER_Y * b->width + MARKER_X, b->width, MarkerBits(b->id, frame));
+    if (b->cornerMarker) {
+        /* The frame's bottom-right corner is the marker, so one call carries both. */
+        FillMarker(b->bits + (h - MARKER_H) * b->width + b->width - MARKER_W, b->width,
+                   MarkerBits(b->id, frame));
     }
-    return SetDIBitsToDevice(b->dc, 0, b->fullTop, b->width, h, 0, 0, 0, h,
+    return SetDIBitsToDevice(b->dc, 0, CONTENT_TOP, b->width, h, 0, 0, 0, h,
                              b->bits, &b->info, DIB_RGB_COLORS) != 0;
 }
 
@@ -509,6 +487,7 @@ FullCleanup(
 {
     free(b->bits);
     b->bits = NULL;
+    b->cornerMarker = FALSE;
 }
 
 /* Read 256x256 back from the screen: screenshots, and what GDI does under translucent windows. */
@@ -825,6 +804,14 @@ RunWorkload(
  * showed it a frame late. Repaint and scroll are several calls anyway; their
  * marker follows the last one, which is when the change is complete.
  *
+ * Inside the call the marker must be the last pixels written: std VGA's
+ * driver copies into the video memory QEMU shows, top row first, so a marker
+ * at the top of a full-screen call shows long before the rest. Key draws its
+ * character left of the marker, in rows that end with the marker's; full and
+ * anim put the marker in the screen's bottom-right corner, the end of their
+ * call. Before each trial type gfxbench writes "SPOT dx dy" to COM1: where
+ * that type's marker is, relative to the usual one at (16,12).
+ *
  * On this driver each trial type also ends with
  *     FLUSH id=N trial=NAME trials=T requests=R submits=S rects=X timer=F
  * the miniport's flush counters over its trials (DESIGN.md section 8): how
@@ -840,18 +827,21 @@ typedef struct _LATENCY {
     void (*cleanup)(BENCH *b);
     BOOL paced;
     BOOL ownMarker;             /* the action draws marker n in its own GDI call */
+    BOOL corner;                /* ...at the screen's bottom-right corner, not at (16,12) */
 } LATENCY;
 
 /*
- * The key trial's strip: the marker, then the typed character beside it, drawn
- * in memory and put on the screen with one blit. The marker keeps its place,
- * centred in the strip's 16 rows.
+ * The key trial's strip: the typed character, then the marker beside it,
+ * drawn in memory and put on the screen with one blit. The marker keeps its
+ * place and fills the strip's last rows at the right, so it is the last thing
+ * the blit writes.
  */
-#define KEY_GAP         8
-#define KEY_CHAR_W      16
-#define KEY_W           (MARKER_W + KEY_GAP + KEY_CHAR_W)
+#define KEY_GAP         4
+#define KEY_X           0
+#define KEY_CHAR_W      (MARKER_X - KEY_X - KEY_GAP)
+#define KEY_W           (MARKER_X - KEY_X + MARKER_W)
 #define KEY_H           16
-#define KEY_Y           (MARKER_Y - (KEY_H - MARKER_H) / 2)
+#define KEY_Y           (MARKER_Y + MARKER_H - KEY_H)
 
 static BOOL
 KeySetup(
@@ -891,40 +881,37 @@ KeyAction(
     )
 {
     /* GDI has finished with the strip: the last trial ended with GdiFlush. */
-    FillMarker(b->bits + (MARKER_Y - KEY_Y) * KEY_W, KEY_W, MarkerBits(b->id, n));
-    PatBlt(b->mem, MARKER_W + KEY_GAP, 0, KEY_CHAR_W, KEY_H, BLACKNESS);
-    TextOutA(b->mem, MARKER_W + KEY_GAP, 0, (n & 1) ? "x" : "o", 1);
-    return BitBlt(b->dc, MARKER_X, KEY_Y, KEY_W, KEY_H, b->mem, 0, 0, SRCCOPY);
+    PatBlt(b->mem, 0, 0, KEY_CHAR_W, KEY_H, BLACKNESS);
+    TextOutA(b->mem, 0, 0, (n & 1) ? "x" : "o", 1);
+    GdiFlush();
+    FillMarker(b->bits + (KEY_H - MARKER_H) * KEY_W + (MARKER_X - KEY_X), KEY_W, MarkerBits(b->id, n));
+    return BitBlt(b->dc, KEY_X, KEY_Y, KEY_W, KEY_H, b->mem, 0, 0, SRCCOPY);
 }
 
-/* The animation, placed so its top-left corner is the marker. */
+/* The animation in the screen's bottom-right corner, its marker in the frame's. */
 static BOOL
 AnimSetup(
     BENCH *b
     )
 {
-    if (!BlitSetup(b)) {
+    if (b->height - BLIT_H < CONTENT_TOP || !BlitSetup(b)) {
         return FALSE;
     }
-    b->blitMarked = TRUE;
+    b->cornerMarker = TRUE;
     return TRUE;
 }
 
-static void
-AnimCleanup(
+/* The whole screen, its marker in the bottom-right corner of the same call. */
+static BOOL
+FullMarkedSetup(
     BENCH *b
     )
 {
-    RECT band;
-
-    MemCleanup(b);
-    /* The last frame reached into the marker band; leave only the band's black. */
-    band.left = 0;
-    band.top = 0;
-    band.right = b->width;
-    band.bottom = CONTENT_TOP;
-    FillRect(b->dc, &band, (HBRUSH)GetStockObject(BLACK_BRUSH));
-    GdiFlush();
+    if (!FullSetup(b)) {
+        return FALSE;
+    }
+    b->cornerMarker = TRUE;
+    return TRUE;
 }
 
 /* A dialog repainting itself: 40 strings, 20 fills and 50 lines, about 110 calls. */
@@ -938,11 +925,11 @@ RepaintAction(
 }
 
 static const LATENCY g_latency[] = {
-    { "key",     KeySetup,        KeyAction,     MemCleanup,  FALSE, TRUE  },
-    { "repaint", TextSetup,       RepaintAction, NULL,        FALSE, FALSE },
-    { "scroll",  ScrollSetup,     ScrollFrame,   NULL,        FALSE, FALSE },
-    { "full",    FullMarkedSetup, FullFrame,     FullCleanup, FALSE, TRUE  },
-    { "anim",    AnimSetup,       BlitFrame,     AnimCleanup, TRUE,  TRUE  },
+    { "key",     KeySetup,        KeyAction,     MemCleanup,  FALSE, TRUE,  FALSE },
+    { "repaint", TextSetup,       RepaintAction, NULL,        FALSE, FALSE, FALSE },
+    { "scroll",  ScrollSetup,     ScrollFrame,   NULL,        FALSE, FALSE, FALSE },
+    { "full",    FullMarkedSetup, FullFrame,     FullCleanup, FALSE, TRUE,  TRUE  },
+    { "anim",    AnimSetup,       BlitFrame,     MemCleanup,  TRUE,  TRUE,  TRUE  },
 };
 
 #define LATENCY_COUNT (sizeof(g_latency) / sizeof(g_latency[0]))
@@ -1019,6 +1006,11 @@ RunLatency(
     if (l->setup != NULL && !l->setup(b)) {
         Report("SKIP id=%d trial=%s reason=%s\n", id, l->name, b->skipReason[0] ? b->skipReason : "setup-failed");
         return;
+    }
+    if (l->corner) {
+        Report("SPOT %d %d\n", b->width - MARKER_W - MARKER_X, b->height - MARKER_H - MARKER_Y);
+    } else {
+        Report("SPOT 0 0\n");
     }
     Report("BEGIN id=%d trial=%s trials=%lu\n", id, l->name, trials);
     Sleep(500);

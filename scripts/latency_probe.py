@@ -66,6 +66,9 @@ class Probe:
         self.lock = threading.Lock()
         self.done = threading.Event()
         self.started = threading.Event()
+        # Where the marker is, relative to where it was found: gfxbench's "SPOT dx dy"
+        # before each trial type (full and anim put theirs in the screen's corner).
+        self.offset = (0, 0)
 
     def wait_for_gfxbench(self, timeout_s: float) -> bool:
         """Wait for gfxbench's first line; False (with a note) if it never came."""
@@ -112,6 +115,12 @@ class Probe:
                         self.write(f'L,{t:.2f},{text}')
                         if text.startswith('GFXBENCH'):
                             self.started.set()
+                        elif text.startswith('SPOT '):
+                            try:
+                                dx, dy = (int(v) for v in text.split()[1:3])
+                                self.offset = (dx, dy)
+                            except ValueError:
+                                pass
                         if text == 'DONE':
                             self.done.set()
                     else:
@@ -327,7 +336,8 @@ def capture_x11(probe: Probe, pid: int, timeout_s: float, on_screen: bool, inter
     interval = interval_ms / 1000
     began = time.perf_counter()
     while not probe.done.is_set() and in_time(timeout_s):
-        pixels = x11.grab(drawable, mx, my, MARKER_W, MARKER_H)
+        dx, dy = probe.offset
+        pixels = x11.grab(drawable, mx + dx, my + dy, MARKER_W, MARKER_H)
         t = now_ms()
         captures += 1
         if pixels is None:
@@ -402,8 +412,10 @@ def capture_screencast(probe: Probe, timeout_s: float, monitor: str) -> None:
         if spot is None:
             state['sample'] = sample                     # for the search in the main thread
             return Gst.FlowReturn.OK
-        mx, my = spot
+        mx, my = spot[0] + probe.offset[0], spot[1] + probe.offset[1]
         buffer, stride = sample.get_buffer(), state['stride']
+        if (my + 7) * stride > buffer.get_size():
+            return Gst.FlowReturn.OK
         row1 = buffer.extract_dup((my + 1) * stride + mx * 4, MARKER_W * 4)
         row6 = buffer.extract_dup((my + 6) * stride + mx * 4, MARKER_W * 4)
         bits = decode_marker(row1, row6)
