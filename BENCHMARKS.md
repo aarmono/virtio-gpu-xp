@@ -1,10 +1,11 @@
 # Comparing display drivers: this driver, QXL and std VGA
 
-Measurements of this driver against the two other ways to run an XP guest under QEMU, taken on 2 and 3 December 2026. The driver is meant for local QEMU windows (SDL or GTK), so what matters most is how quickly and smoothly a change in the guest shows up in that window. Raw drawing throughput comes second.
+Measurements of this driver against the two other ways to run an XP guest under QEMU, taken on 2, 3 and 5 December 2026. The driver is meant for local QEMU windows (SDL or GTK), so what matters most is how quickly and smoothly a change in the guest shows up in that window. Raw drawing throughput comes second.
 
 The same benchmarks ran on two hosts:
 
 - **Physical host** (the main results): Xeon E5-1620 v3, Windows 10 Pro 22H2, Radeon RX 580 driving a local 1920×1080 60 Hz display at 100% scaling. The probe read the screen every 16.7 ms, one refresh.
+- **Linux host** (5 December, with KVM): Ryzen 7 6800H, Ubuntu 24.04 with GNOME 46 on Wayland, QEMU 8.2.2. See [Results on the Linux host](#results-on-the-linux-host).
 - **VMware host** (the first run): a VMware virtual machine with a virtual display adapter, reached over Remote Desktop. RDP paced that desktop at about 30 frames a second, so every screen read took 18–35 ms, and WHPX ran nested inside VMware. Its std VGA and QXL numbers are far higher than on bare metal; see [std VGA and QXL under WHPX on bare metal](#std-vga-and-qxl-under-whpx-on-bare-metal).
 
 ## Summary
@@ -19,6 +20,7 @@ On the physical host:
 - **Throughput: this driver now leads every workload**, at 6–140× QXL and 28–280× std VGA. The shared slots made the small-call workloads (text, fill, lines) 50–100× faster than before ([table](#throughput-frames-per-second-in-the-guest-operations-per-second-in-brackets-where-a-frame-is-several-calls)).
 - **std VGA and QXL are slow whenever they draw much into video memory**: a full-screen update takes std VGA 120 ms in the guest. Under WHPX on bare metal the guest's video memory behaves as if uncached; this driver never draws into video memory and is unaffected. See [below](#std-vga-and-qxl-under-whpx-on-bare-metal).
 - **QEMU's interrupt controller setting matters for this driver.** On a Windows 10 host QEMU emulates the guest's local APIC itself, and every IOCTL then costs five exits to it (176 µs). With `-machine kernel-irqchip=on`, Hyper-V emulates the APIC instead. The IOCTL then takes 28 µs, this driver's drawing time in the guest drops to a fifth, and changes reach an SDL window 1.5–6 ms sooner, at about 30% of small-call GDI throughput ([details](#where-the-ioctls-time-goes)).
+- **On the Linux host (KVM) this driver leads every trial in QEMU's window directly**, with a keystroke in 1.5 ms and a full-screen redraw in 3.1 ms under SDL. In what GNOME shows, it leads the keystroke and full-screen trials but loses its repaint and scroll lead under GTK, because those reach the window in two parts ([details](#results-on-the-linux-host)).
 - **DirectDraw:** only this driver accelerates it. QXL's XP driver reports no DirectDraw hardware at all (everything runs in DirectDraw's software emulation), and locking the primary surface fails on both QXL and std VGA.
 
 ## What was compared
@@ -306,9 +308,76 @@ On the physical host, std VGA's throughput is 20–230× lower than on the VMwar
 
 The likely cause: XP maps a display adapter's video memory as uncached device memory, as it does for any PCI memory range, and Hyper-V on bare metal honours that, so every access std VGA and QXL make to video memory is uncached. Nested inside VMware, the outer hypervisor's own mapping most likely overrode it. Hiding MTRRs from the guest changed nothing, which points at the page attributes rather than the MTRRs, though WHPX may not pass that CPU flag on. Not confirmed from inside the guest.
 
-This driver draws into ordinary guest memory and never maps video memory, so it is unaffected. For XP under WHPX on a physical Windows machine, the physical-host tables are what a user sees. Under KVM on Linux, which normally ignores the guest's choice of memory type for this kind of memory, std VGA and QXL probably behave more like the VMware column; not measured.
+This driver draws into ordinary guest memory and never maps video memory, so it is unaffected. For XP under WHPX on a physical Windows machine, the physical-host tables are what a user sees. std VGA and QXL are just as slow under KVM on the AMD Linux host (std VGA: 13.9 fullscreen and 31.9 scroll frames a second; [Linux results](#results-on-the-linux-host)). KVM on AMD keeps the guest's memory type, so this fits the same explanation.
 
 Raw results: `vm\bench\probe\`.
+
+## Results on the Linux host
+
+Taken on 5 December 2026 on an AMD Ryzen 7 6800H (Radeon 680M), Ubuntu 24.04, GNOME 46 on Wayland, driving a 1920×1080 60 Hz TV over HDMI at 100% scaling. QEMU 8.2.2 (Ubuntu's) with KVM, `-machine pc -cpu qemu64,-svm`, 1 GB, a copy of the Windows hosts' bench disk with this driver updated to the free build of commit fad1cf5 (from CI). The latency runs use gfxbench from commit f0b866b, whose key, full and anim trials draw their marker inside the change's own GDI call ([above](#latency-in-a-local-window)), so those three can't be compared directly with the Windows tables. Repaint, scroll and every throughput workload are unchanged. The scripts were the Python ports ([On a Linux host](#on-a-linux-host)). Raw results are in `vm/bench/linux-latency-2/`, `linux-latency-screencast-gtk-2/`, `linux-latency-screencast-sdl-2/` and `linux-throughput/` (not in the repository).
+
+- **This driver leads every latency trial when QEMU's window is read directly**, by 3–30×: a keystroke reaches an SDL window in 1.5 ms and a full-screen redraw in 3.1 ms, against 16 and 41–94 ms for QXL and std VGA. It shows a 60 fps animation at 60 fps in both SDL and GTK.
+- **In what GNOME shows (screencast), it leads keystrokes and full-screen redraws**: 15–16 ms under SDL, 2–8× faster than QXL and std VGA. Under GTK it takes 28–30 ms, a smaller lead (key 27.6 against 32–35 ms). Its repaint and scroll arrive as two batches (the first right away, the rest after the 1 ms hold-off), and the screencast records the second late (see the `screencast` note [below](#on-a-linux-host)). That puts its GTK repaint level with QXL and std VGA and its GTK scroll behind QXL's.
+- **Throughput is 1.2–3× the Windows physical host's**, and 17–725× QXL's and std VGA's. The two hosts' CPUs differ, so this doesn't isolate KVM.
+- **std VGA and QXL are as slow under KVM here as under WHPX**: std VGA spends 76–80 ms of guest time on a full-screen update and 62 ms on a scroll. That is what an uncached mapping of their video memory would give (see [std VGA and QXL under WHPX on bare metal](#std-vga-and-qxl-under-whpx-on-bare-metal)); KVM on AMD keeps the guest's memory type for that mapping.
+- **The fixed driver runs with KVM's in-kernel interrupt controller.** Builds before fad1cf5 bugchecked with 0xD1 at boot under KVM unless QEMU ran with `-machine kernel-irqchip=split`.
+
+### Latency, QEMU's window read directly (milliseconds, median / 90th percentile, 40 trials each)
+
+Read through X11 about 1,500 times a second, with QEMU on Xwayland (`--capture window`). This leaves out the compositor, which adds up to one refresh (16.7 ms) to every device alike.
+
+| Trial | this driver, SDL | QXL, SDL | std VGA, SDL | this driver, GTK | QXL, GTK | std VGA, GTK |
+|---|---|---|---|---|---|---|
+| key | **1.5** / 1.7 | 15.9 / 29 | 15.9 / 27 | **2.7** / 3.5 | 10.9 / 17 | 10.5 / 18 |
+| repaint | **4.1** / 5.7 | 41.0 / 54 | 38.1 / 48 | **8.3** / 20 | 34.1 / 51 | 32.9 / 47 |
+| scroll | **3.4** / 3.8 | 20.6 / 27 | 76.4 / 89 | **5.5** / 6.1 | 13.0 / 19 | 77.4 / 86 |
+| full | **3.1** / 3.4 | 41.3 / 53 | 94.2 / 103 | **5.8** / 6.9 | 38.1 / 44 | 94.6 / 110 |
+| anim, median latency | **1.3** | 12.7 | 16.0 | **3.6** | 11.8 | 12.1 |
+| anim, frames shown per second | **60.3** | 33.5 | 33.2 | **60.3** | 59.4 | 33.8 |
+
+Time the guest spent drawing, median milliseconds (SDL run / GTK run):
+
+| Trial | this driver | QXL | std VGA |
+|---|---|---|---|
+| key | 0.4 / 1.2 | 0.2 / 0.2 | 0.3 / 0.4 |
+| repaint | 0.8 / 2.1 | 27 / 18 | 18 / 20 |
+| scroll | 1.2 / 1.9 | 0.7 / 0.8 | 62 / 62 |
+| full | 1.6 / 2.4 | 21 / 21 | 76 / 80 |
+| anim, per frame | 0.4 / 0.3 | 2.3 / 2.3 | 7.8 / 8.1 |
+
+Every key, repaint, scroll and full trial was seen. This driver sent the key, full and anim changes to QEMU as one batch each, and the repaint and scroll as two (2.0–2.4 on average). QEMU updates std VGA's and QXL's window only on its 30 ms display refresh under SDL, so they show about 33 fps there. std VGA's GTK animation varied between runs as the animation moved: 57.6 fps with the old gfxbench (animation at 64,64), 47.0 with an intermediate build (at the top-left corner), and 33.8 with this one (bottom-right corner). This was not investigated.
+
+### Latency as GNOME shows it (milliseconds, median / 90th percentile, 40 trials each)
+
+Recorded through Mutter's ScreenCast (`--capture screencast`), with QEMU on native Wayland: GTK by default, SDL with `SDL_VIDEODRIVER=wayland`. The stream delivers frames one or two refreshes apart, so these numbers are coarse, and a change made in two parts reads about 30 ms late ([details](#on-a-linux-host)).
+
+| Trial | this driver, SDL | QXL, SDL | std VGA, SDL | this driver, GTK | QXL, GTK | std VGA, GTK |
+|---|---|---|---|---|---|---|
+| key | **14.9** / 15 | 36.1 / 49 | 42.0 / 55 | **27.6** / 28 | 35.1 / 41 | 32.2 / 41 |
+| repaint | **53.4** / 60 | 75.8 / 93 | 56.2 / 73 | **65.0** / 74 | 65.3 / 89 | 68.7 / 87 |
+| scroll | **16.9** / 58 | 44.4 / 56 | 116 / 134 | 68.2 / 75 | **37.6** / 43 | 116 / 136 |
+| full | **16.4** / 17 | 69.1 / 75 | 130 / 145 | **29.6** / 30 | 60.1 / 65 | 136 / 154 |
+| anim, median latency | **28.6** | 41.4 | 48.7 | **41.1** | 44.6 | 60.6 |
+| anim, frames shown per second | **43.4** | 33.5 | 32.3 | 42.2 | **43.7** | 40.1 |
+
+The animation's latencies hardly vary within a run (this driver's GTK median 41.1, p90 41.3): the guest's 60 fps pacing locks to the stream's frame timing, so they shift from run to run by up to a refresh. A run with the old gfxbench had this driver's GTK key at 55.2 and full at 59.1: its separately drawn marker went to QEMU in a second batch and was recorded a frame late.
+
+### Throughput on the Linux host (frames per second in the guest; operations per second in brackets where a frame is several calls)
+
+Medians of three 5-second passes, headless, gfxbench from before the marker change (its throughput workloads are unchanged). Raw results: `vm/bench/linux-throughput/`.
+
+| Workload | this driver | QXL | std VGA |
+|---|---:|---:|---:|
+| text (40 `TextOut` a frame) | **16,206 (648,243)** | 156 (6,253) | 204 (8,177) |
+| fill (20 64×64 `PatBlt`) | **18,571 (371,424)** | 171 (3,427) | 123 (2,461) |
+| lines (50 one-pixel lines) | **13,468 (673,417)** | 155 (7,728) | 357 (17,823) |
+| scroll (800×600 screen-to-screen copy) | **16,461** | 951 | 31.9 |
+| blit (320×240 from memory) | **30,274** | 443 | 133 |
+| fullscreen (`SetDIBitsToDevice`, 1024×736) | **10,079** | 48.8 | 13.9 |
+| readback (256×256 screen to memory) | **53,845** | 99.2 | 196 |
+| DirectDraw blit, 320×240 | **34,160** | 441 (emulated) | 133 (emulated) |
+| DirectDraw stretch to 640×480 | **8,966** | 436 (emulated) | 32.0 (emulated) |
+| DirectDraw primary lock, full screen written | **2,626** | lock fails | lock fails |
 
 ## Results on the VMware host
 
@@ -412,7 +481,7 @@ What differs from the Windows runs:
 - **How the window is read** (`latency.py --capture`). Windows has one way to read what is on screen. GNOME on Wayland has none that keeps up, so there are three:
   - `window`, the default under Wayland, reads QEMU's own window through X11, about 1,500 times a second. QEMU then runs on Xwayland (the script sets `SDL_VIDEODRIVER=x11` and `GDK_BACKEND=x11`; SDL uses X11 by default anyway). It sees a change as soon as QEMU hands it to the X server, so it leaves out the compositor, which the Windows numbers include. On a GTK window on this host, a screencast of the same window saw each change 14 ms later (median, 13–16 ms at p90), one refresh. Compare its numbers with each other, not with the Windows tables. The window can be covered while it runs.
   - `screen`, the default in an X11 session (such as "Ubuntu on Xorg"), reads the screen through X11 as the Windows probe did. It includes the compositor. Leave the screen alone while it runs: the window is asked to stay on top.
-  - `screencast` records the monitor through Mutter's ScreenCast API. It shows what GNOME shows, with QEMU on its own default backends (GTK on native Wayland). GNOME 46 caps the stream at the refresh rate and then drops about every other frame, so frames arrive about 30 times a second. A change can show up a refresh or more late, the animation's shown fps cannot pass about 30, and outliers of 50 ms or more occur.
+  - `screencast` records the monitor through Mutter's ScreenCast API. It shows what GNOME shows, with QEMU on its own default backends (GTK on native Wayland). GNOME 46 sends a frame only when the screen changes, and its rate limiter drops some of them: on this 60 Hz screen, frames came one or two refreshes apart, so a 60 fps animation showed at 40–45 fps at most. A change can show up a refresh or more late, and outliers of 50 ms or more occur. A change that reaches the window in two parts a millisecond or two apart (this driver's repaint and scroll, below) suffers most: GNOME shows the parts in consecutive frames, and the stream sends the first and often drops the second, so it records the complete change about 30 ms after GNOME showed it. The "captures" line of a screencast run counts only the frames GNOME sent, so it is not a frame rate.
 - **Display scaling must be 100%**, as on Windows, and `--capture screencast` needs QEMU's window on the monitor it records (the primary, or `--monitor HDMI-1`).
 
 ### Next steps
@@ -420,7 +489,7 @@ What differs from the Windows runs:
 1. ~~Find where this driver's per-call GDI cost goes in the latency run.~~ Done: it was the flush round trips, each stalling the guest while QEMU presents (see [above](#the-flush-hold-off-and-the-repaint)). The rest of the gap was the IOCTL per call, now skipped while a batch is pending (see [the shared slots](#the-per-call-ioctl-and-the-shared-slots)). The IOCTL's 190 µs is now [explained](#where-the-ioctls-time-goes): the IRP's completion APC, five exits to QEMU's APIC. Still open: how much of each batch's 1.25 ms is SDL's present and how much the round trip itself, and the repaint on the VMware host (about 5 ms a call there, not measured since).
 2. ~~Run the full three-device latency comparison again with the current driver.~~ Done ([above](#latency-milliseconds-median--90th-percentile-40-trials-each)). ~~Still open from it: a keystroke takes 3.9 ms in the guest under SDL and 1.5 under GTK, against 0.2–0.3 for QXL and std VGA, for one `TextOut` and its two flushes.~~ That was the exits to QEMU's APIC: 0.3 ms with `kernel-irqchip=on` ([details](#with-the-apic-in-hyper-v-kernel-irqchipon)).
 3. ~~Find what QEMU's GTK window adds for virtio-gpu: 7–11 ms on every single change against SDL. std VGA and QXL show no such gap.~~ Done: GTK paints a change about one refresh later than SDL, after the flush has reached QEMU's GTK code ([details](#gtk-against-sdl)).
-4. Confirm the uncached-video-memory explanation for std VGA and QXL from inside the guest (time the same copy into video memory mapped cached and uncached), or measure them under KVM.
+4. Confirm the uncached-video-memory explanation for std VGA and QXL from inside the guest (time the same copy into video memory mapped cached and uncached). Under KVM on an AMD host they are as slow as under WHPX ([Linux results](#results-on-the-linux-host)); an Intel host, where KVM may override the guest's memory type, is untested.
 5. For a finer view than screen reads give, timestamp in QEMU's own display code (its `-trace` events for the UI) instead of reading the screen.
 6. Decide whether to recommend `-machine kernel-irqchip=on` for this driver in the README. First test it further: hibernation and resume, a long session, `-M q35,pic=off` (which QEMU's documentation suggests), and what the "interrupt vector 0" warning drops.
 7. Measure the IOCTL under KVM, where the APIC exits should be handled in the kernel or not happen at all.

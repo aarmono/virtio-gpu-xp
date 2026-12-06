@@ -27,10 +27,11 @@ Capture methods (--capture):
               stay visible and is asked to stay on top.
   screencast  Mutter's ScreenCast D-Bus API, recording the monitor through
               PipeWire: what the compositor shows, under Wayland, with QEMU
-              on its default backend (GTK native Wayland). GNOME 46 caps a
-              stream at the refresh rate and its limiter drops alternate
-              frames on a 60 Hz screen, so frames arrive about 30 times a
-              second; each latency can then read up to one refresh late.
+              on its default backend (GTK native Wayland). GNOME 46 sends a
+              frame only when the screen changes, and its rate limiter drops
+              some: on a 60 Hz screen frames came one or two refreshes apart
+              (40-45 a second for a 60 fps animation), so a latency can read
+              a refresh or more late.
 
 Output (CSV): "# ..." notes, "L,ms,line" serial lines, "V,ms,id,n" markers.
 """

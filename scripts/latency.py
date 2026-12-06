@@ -33,9 +33,9 @@ How the window is read (--capture; latency_probe.py has the details):
               the compositor shows, as on Windows. The window is asked to
               stay on top; leave the screen alone while it runs.
   screencast  the screen, through Mutter's ScreenCast: what GNOME shows, with
-              QEMU on its own default backends. GNOME 46 delivers about 30
-              frames a second from a 60 Hz screen, so latencies read up to
-              a refresh late and the animation's shown fps tops out near 30.
+              QEMU on its own default backends. GNOME 46 sends frames one or
+              two refreshes apart, so latencies can read a refresh or more
+              late and the animation's shown fps tops out near 45.
 
 Trials (gfxbench.c, "gfxbench latency"), each from a quiet screen:
     key       one character drawn
