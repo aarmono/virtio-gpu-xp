@@ -166,7 +166,7 @@ def read_latency(path: Path):
 
 
 class SessionGuard:
-    """Refuse a locked GNOME screen, and keep it from idling into the lock while a run lasts."""
+    """Refuse a locked GNOME screen or one with no monitor, and keep it from idling into the lock while a run lasts."""
 
     def __init__(self):
         self.bus = self.cookie = None
@@ -192,6 +192,17 @@ class SessionGuard:
             return
         if locked:
             raise TestError('The screen is locked or blanked. Unlock it and keep it on for the run.')
+        try:
+            state = self._call('org.gnome.Mutter.DisplayConfig', '/org/gnome/Mutter/DisplayConfig',
+                               'org.gnome.Mutter.DisplayConfig', 'GetCurrentState', None,
+                               '(ua((ssss)a(siiddada{sv})a{sv})a(iiduba(ssss)a{sv})a{sv})')
+        except self.GLib.Error:
+            return
+        if not state[2]:
+            # With no display GNOME paints nothing: GTK windows stop updating, a
+            # screencast has nothing to record, and only SDL would still give numbers.
+            raise TestError('GNOME has no monitor (is the display off, or on another input?). '
+                            'Turn it on and keep it on for the run.')
 
     def inhibit(self) -> None:
         if not self.bus or self.cookie:
